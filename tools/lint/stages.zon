@@ -5,7 +5,7 @@
     .@"core-is-pure" = .@"error",
     .@"no-error-control-flow" = .@"error",
     .@"layer-order" = .@"error",
-    .@"formal-drift" = .warn,
-    .@"evidence-integrity" = .warn,
-    .@"ci-parity" = .warn,
+    .@"formal-drift" = .@"error",
+    .@"evidence-integrity" = .@"error",
+    .@"ci-parity" = .@"error",
 }
