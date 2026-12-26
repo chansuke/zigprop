@@ -305,6 +305,10 @@ targets with `zig build validation` (T1–T9e, then v0.4's T10–T14). Formattin
 with
 `zig fmt --check src tests bench validation build.zig build.zig.zon`.
 
+For a release, wait for the CI push run on `main` for the release
+commit to succeed before pushing the version tag. To retry an
+existing tag, dispatch the Release workflow from `main`.
+
 - License: MIT
 - Zig: developed and CI-tested against the latest stable (0.17.1).
   `minimum_zig_version = "0.17.0"` is the consumer floor within the
