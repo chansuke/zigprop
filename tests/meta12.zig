@@ -337,7 +337,7 @@ test "drawn: the printed section groups a step's draws and marks the last step" 
         .{ .step = 0, .text = @constCast(".push") },
         .{ .step = 0, .text = @constCast("3") },
         .{ .step = 1, .text = @constCast(".push") },
-        .{ .step = 1, .text = @constCast("10") },
+        .{ .step = 1, .text = @constCast("line one\nline two\t\x1b") },
     };
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -346,7 +346,7 @@ test "drawn: the printed section groups a step's draws and marks the last step" 
         \\  drawn:
         \\    0
         \\    step 0: .push, 3
-        \\    step 1: .push, 10   <- failed here
+        \\    step 1: .push, line one\x0aline two\x09\x1b   <- failed here
         \\
     , out.written());
     // A property that drew nothing prints no section.

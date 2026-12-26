@@ -119,13 +119,15 @@ fn propNoDraw(_: void, _: *zigprop.Case, _: void) anyerror!bool {
 /// one through. std's FailingAllocator fails every allocation from its
 /// index on, so the report's own copies would fail too and hide an OOM
 /// that the property path swallowed.
+/// Disable in-place growth so the allocation indices do not depend on
+/// which size class or address the testing allocator picks on each run.
 const FailOnce = struct {
     child: std.mem.Allocator,
     fail_at: usize,
     count: usize = 0,
 
     fn allocator(self: *FailOnce) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
     }
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
@@ -133,16 +135,6 @@ const FailOnce = struct {
         defer self.count += 1;
         if (self.count == self.fail_at) return null;
         return self.child.rawAlloc(len, alignment, ra);
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        const self: *FailOnce = @ptrCast(@alignCast(ctx));
-        return self.child.rawResize(memory, alignment, new_len, ra);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        const self: *FailOnce = @ptrCast(@alignCast(ctx));
-        return self.child.rawRemap(memory, alignment, new_len, ra);
     }
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
@@ -178,6 +170,7 @@ test "case: out of memory while drawing in the property is an error, never a fai
             try testing.expectEqual(error.OutOfMemory, err);
             errors += 1;
         }
+        try testing.expect(failing.count > i);
     }
     try testing.expectEqual(total, errors);
 }

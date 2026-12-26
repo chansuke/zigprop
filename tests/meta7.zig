@@ -1,9 +1,8 @@
 //! v0.2 milestone 3: recursive types (design v0.2 §3).
 //!
 //! This file is also the compile-time prerequisite of §3.2/§3.4:
-//! the fact that it compiles at all proves that self-recursion,
-//! mutual recursion and union-mediated recursion terminate at
-//! comptime under the unfolding cap. The tests then pin the depth
+//! compilation checks self-recursion, mutual recursion and
+//! union-mediated recursion. The tests then pin the depth
 //! semantics of §3.4: max_depth = 0 cuts every recursive
 //! occurrence, depth is restored across siblings and on error
 //! paths, and the cut form consumes no length/tag draws.
@@ -195,7 +194,7 @@ test "recursion: shrinking a tree failure promotes the failing subtree" {
     try std.testing.expectEqualSlices(u64, &.{ 14, 0 }, keys.items);
 }
 
-test "recursion: max_depth above the comptime cap is InvalidConfig" {
+test "recursion: max_depth above the cap is InvalidConfig" {
     const prop = struct {
         fn p(_: Tree) bool {
             return true;

@@ -20,20 +20,66 @@ env:
   TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
+  resolve-release:
+    name: resolve a CI-verified release commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Require a release tag on main with successful CI
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Dispatch releases from main." >&2
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "Expected a version tag such as v0.4.0." >&2
+            exit 1
+          fi
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "GitHub did not return a commit SHA for the tag." >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$sha" != "$GITHUB_SHA" ]]; then
+            echo "The tag moved after the push that started this run." >&2
+            exit 1
+          fi
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...main" --jq .status)
+          if [[ "$status" != identical && "$status" != ahead ]]; then
+            echo "$TAG must point to a commit on main." >&2
+            exit 1
+          fi
+          conclusion=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$sha" -f per_page=1 \
+            --jq '.workflow_runs[0].conclusion')
+          if [[ "$conclusion" != success ]]; then
+            echo "Wait for CI on main to pass for $sha, then rerun the release." >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   verify-release:
     name: verify the tagged commit
+    needs: resolve-release
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
-      sha: ${{ steps.resolve.outputs.sha }}
+      package-hash: ${{ steps.package.outputs.hash }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          ref: refs/tags/${{ env.TAG }}
-      - name: Resolve the tag to the commit every check uses
-        id: resolve
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          ref: ${{ needs.resolve-release.outputs.sha }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
@@ -95,8 +141,11 @@ jobs:
       - name: Consumer smoke (path dependency, fresh cache)
         run: zig build consumer
       - name: Consumer smoke (fetched archive of the tagged commit)
+        id: package
         shell: bash
         working-directory: tests/consumer
+        env:
+          VERIFIED: ${{ needs.resolve-release.outputs.sha }}
         run: |
           set -euo pipefail
           # A path dependency ignores build.zig.zon's .paths; a fetched
@@ -112,56 +161,69 @@ jobs:
               .paths = .{ "build.zig", "build.zig.zon", "consumer.zig" },
           }
           ZON
-          zig fetch --save=zigprop "${{ github.server_url }}/${{ github.repository }}/archive/${{ steps.resolve.outputs.sha }}.tar.gz"
+          zig fetch --save=zigprop "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/archive/$VERIFIED.tar.gz"
           zig build test --summary all
+          hash=$(awk -F '"' '/^[[:space:]]*\.hash = / { print $2 }' build.zig.zon)
+          if [[ ! "$hash" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Expected a single Zig package hash." >&2
+            exit 1
+          fi
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
-  # The same Lean and TLC checks as formal.yml, on the commit verify-release
-  # resolved. A release commit only changes build.zig.zon's version, which
+  # The same Lean and TLC checks as formal.yml, on the resolved commit.
+  # A release commit only changes build.zig.zon's version, which
   # matches none of formal.yml's path filters, so formal.yml would not run
   # on it by itself.
   formal:
-    needs: verify-release
+    needs: [resolve-release, verify-release]
     uses: ./.github/workflows/formal.yml
     with:
-      ref: ${{ needs.verify-release.outputs.sha }}
+      ref: ${{ needs.resolve-release.outputs.sha }}
 
   publish:
     name: publish the release notes
-    needs: [formal, verify-release]
+    needs: [resolve-release, formal, verify-release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - name: The tag still points at the verified commit
+      - name: Publish only if the tag still points at the verified commit
         env:
           GH_TOKEN: ${{ github.token }}
-          VERIFIED: ${{ needs.verify-release.outputs.sha }}
+          VERIFIED: ${{ needs.resolve-release.outputs.sha }}
         run: |
           set -euo pipefail
-          now=$(gh api "repos/${{ github.repository }}/commits/refs/tags/$TAG" --jq .sha)
+          now=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
           if [ "$now" != "$VERIFIED" ]; then
             echo "$TAG points at $now, but the checks ran on $VERIFIED" >&2
             exit 1
           fi
-      - name: Create the GitHub release for the tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$TAG" --repo "${{ github.repository }}" --verify-tag --generate-notes
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
 
   post-release-smoke:
     name: smoke the published tag tarball
-    needs: publish
+    needs: [resolve-release, verify-release, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
-      issues: write
     steps:
+      - name: Confirm the published tag points at the verified commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED: ${{ needs.resolve-release.outputs.sha }}
+        run: |
+          set -euo pipefail
+          now=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          if [ "$now" != "$VERIFIED" ]; then
+            echo "$TAG points at $now, but the checks ran on $VERIFIED" >&2
+            exit 1
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          ref: ${{ env.TAG }}
+          ref: ${{ needs.resolve-release.outputs.sha }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
@@ -169,6 +231,8 @@ jobs:
       - name: Build tests/consumer/ against the tag tarball
         shell: bash
         working-directory: tests/consumer
+        env:
+          EXPECTED_HASH: ${{ needs.verify-release.outputs.package-hash }}
         run: |
           set -euo pipefail
           # Drop the path dependency, then let zig fetch add the tarball
@@ -184,19 +248,33 @@ jobs:
               .paths = .{ "build.zig", "build.zig.zon", "consumer.zig" },
           }
           ZON
-          zig fetch --save=zigprop "${{ github.server_url }}/${{ github.repository }}/archive/refs/tags/$TAG.tar.gz"
+          zig fetch --save=zigprop "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/archive/refs/tags/$TAG.tar.gz"
+          hash=$(awk -F '"' '/^[[:space:]]*\.hash = / { print $2 }' build.zig.zon)
+          if [[ -z "$EXPECTED_HASH" || "$hash" != "$EXPECTED_HASH" ]]; then
+            echo "The tag archive does not match the verified Zig package." >&2
+            exit 1
+          fi
           {
             echo "Package hash of $TAG:"
             echo '```'
-            grep -E '\.hash = ' build.zig.zon
+            echo "$hash"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           zig build test --summary all
-      - name: Open an issue if the smoke failed
-        if: failure()
+
+  report-smoke-failure:
+    name: report failed release smoke test
+    needs: post-release-smoke
+    if: failure() && needs.post-release-smoke.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh issue create --repo "${{ github.repository }}" \
+          gh issue create --repo "$GITHUB_REPOSITORY" \
             --title "Post-release smoke failed for $TAG" \
-            --body "The consumer project did not build or pass against the $TAG tarball: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            --body "The release smoke check failed for $TAG: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

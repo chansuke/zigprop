@@ -82,6 +82,13 @@ regression entry to paste.
   cannot corrupt the reported value. A type that declares `format` is
   shown with `{f}`, anything else with `{any}`. `{any}` does not use
   the `format` of types nested inside the value.
+- Use `Report.deinit()` to release its choices and displays. The defaulted
+  `Report.Failed.payload_storage` field tracks a shared allocation for
+  those slices when the runner packs them together.
+- The `*OrError` wrappers escape ASCII control bytes in displayed
+  values. They still print generated values and replay choices. For
+  tests that use sensitive data, use `check`, `checkCustom` or
+  `checkWith` and publish only diagnostics you have redacted.
 - Known limitation: errors returned by a **custom generator** are not
   failures. Apart from `error.InvalidGeneration`, which discards the
   case, they propagate out of `check` / `checkCustom` / `checkWith`
@@ -113,6 +120,7 @@ test "sorting sorts" {
     try zigprop.checkWithOrError(std.testing.allocator, []const u32, void, {}, null, sortsCorrectly, .{
         .regressions = file.entries,
         .regression_id = "sorting",
+        .fail_on_stale = true,
     });
 }
 ```
@@ -139,8 +147,10 @@ The wrappers print every stale entry. With
 `Config.fail_on_stale = true` (default `false`) they also return
 `error.StaleRegression` once the property passes.
 
-Known miss: a change inside a custom generator that keeps the same
-draw shape is not detected.
+The fingerprint checks structural compatibility. A change inside a
+custom generator that keeps the same draw shape can go undetected.
+For security-sensitive regressions, also keep a test that asserts
+the expected behavior on a concrete input.
 
 ### Drawing inside the property (v0.4, unreleased)
 
@@ -304,6 +314,10 @@ Run the tests with `zig build test` (152 tests) and the validation
 targets with `zig build validation` (T1–T9e, then v0.4's T10–T14). Formatting is checked
 with
 `zig fmt --check src tests bench validation build.zig build.zig.zon`.
+
+For a release, wait for the CI push run on `main` for the release
+commit to succeed before pushing the version tag. To retry an
+existing tag, dispatch the Release workflow from `main`.
 
 - License: MIT
 - Zig: developed and CI-tested against the latest stable (0.17.1).

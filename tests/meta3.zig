@@ -135,26 +135,33 @@ test "shrink: slices shrink to a shortlex-smaller still-failing sequence" {
 // ---------------------------------------------------------------------
 
 test "shrink: initialization OOM does not leak the copied sequence" {
-    // fail_index counts allocations from 0: the copies are choices
-    // (0), keys (1), skips (2) and spans (3). Failing the last one
-    // must not leak the first three. (v0.2 copied a display string
-    // as the fourth; v0.3 regenerates displays in the runner, §5.5.)
+    // All four lists spill out of the inline scratch buffer. Failing
+    // the span allocation must free the choices, keys and skip flags.
+    const n = 4096;
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 3 });
-    const initial = [_]Choice{.{ .bound = 10, .value = 7 }};
-    const spans = [_]zigprop.internal.Span{.{ .start = 0, .end = 1, .info = .{ .occurrence = .{ .type_id = 0 } } }};
-    try std.testing.expectError(error.OutOfMemory, zigprop.internal.shrinkSpanned(
-        failing.allocator(),
+    const allocator = failing.allocator();
+    const initial: [n]Choice = @splat(.{ .bound = 10, .value = 7 });
+    const spans: [n]zigprop.internal.Span = @splat(.{ .start = 0, .end = n, .info = .{ .occurrence = .{ .type_id = 0 } } });
+    const keys: [n]u64 = @splat(7);
+    const skips: [n]bool = @splat(false);
+    const result = zigprop.internal.shrinkSpanned(
+        allocator,
         u32,
         null,
         smallOnly,
         .{},
         10,
         &initial,
-        &.{7},
-        &.{false},
+        &keys,
+        &skips,
         &spans,
         .{},
-    ));
+    );
+    if (result) |r| {
+        allocator.free(r.choices);
+        allocator.free(r.draws);
+    } else |_| {}
+    try std.testing.expectError(error.OutOfMemory, result);
 }
 
 var sticky_gen_calls: usize = 0;

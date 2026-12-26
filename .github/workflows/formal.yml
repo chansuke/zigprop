@@ -36,10 +36,26 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.ref }}
+      - name: Install the checksum-pinned Lean toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=4.36.0
+          sha256=2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+          if [[ "$(cat formal/lean/lean-toolchain)" != "leanprover/lean4:v$version" ]]; then
+            echo "Update the pinned Lean version and digest together with formal/lean/lean-toolchain." >&2
+            exit 1
+          fi
+          archive="$RUNNER_TEMP/lean.tar.zst"
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+            -o "$archive" "https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst"
+          printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check -
+          mkdir "$RUNNER_TEMP/lean"
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP/lean" --strip-components=1
+          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
       - name: Build Lean model
-        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
-        with:
-          lake-package-directory: formal/lean
+        working-directory: formal/lean
+        run: lake build
       - name: Axiom audit (no sorryAx in key theorems)
         working-directory: formal/lean
         run: ./check-axioms.sh

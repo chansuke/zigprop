@@ -134,7 +134,12 @@ fn customFp() zigprop.Fingerprint {
 
 test "stale: unconsumed suffix is not counted as passed" {
     const entries = [_]zigprop.Regression{.{ .id = "s", .gen_version = zigprop.generator_version, .fingerprint = customFp(), .choices = &.{ 5, 99 } }};
-    var r = try zigprop.checkCustom(std.testing.allocator, u32, singleDraw, alwaysTrue, .{ .regressions = &entries, .regression_id = "s", .max_cases = 1 });
+    var r = try zigprop.checkCustom(std.testing.allocator, u32, singleDraw, alwaysTrue, .{
+        .regressions = &entries,
+        .regression_id = "s",
+        .max_cases = 1,
+        .limits = .{ .max_draws = 1 },
+    });
     defer r.deinit();
     try std.testing.expectEqual(@as(usize, 0), r.passed.regressions.passed);
     try std.testing.expectEqual(@as(usize, 1), r.passed.regressions.stale.len);
@@ -143,7 +148,11 @@ test "stale: unconsumed suffix is not counted as passed" {
 
 test "stale: a failing replay with a suffix is still reported as a failure" {
     const entries = [_]zigprop.Regression{.{ .id = "s", .gen_version = zigprop.generator_version, .fingerprint = customFp(), .choices = &.{ 25, 99 } }};
-    var r = try zigprop.checkCustom(std.testing.allocator, u32, singleDraw, smallOnly, .{ .regressions = &entries, .regression_id = "s" });
+    var r = try zigprop.checkCustom(std.testing.allocator, u32, singleDraw, smallOnly, .{
+        .regressions = &entries,
+        .regression_id = "s",
+        .limits = .{ .max_draws = 1 },
+    });
     defer r.deinit();
     try std.testing.expect(r == .failed);
     try std.testing.expectEqual(@as(usize, 0), r.failed.origin.regression.index);
