@@ -113,7 +113,7 @@ pub const OriginalDisplayCache = struct {
             destination[at..][0..16].* = @select(u8, indices < @as(Chars, @splat(10)), indices | @as(Chars, @splat('0')), punctuation);
         }
         for (destination[at..], at..) |*byte, i| {
-            const index = encoded[i / 2] >> @as(u3, @intCast((i & 1) * 4)) & 15;
+            const index = (encoded[i / 2] >> @as(u3, @intCast((i & 1) * 4))) & 15;
             byte.* = decode[index];
         }
     }
