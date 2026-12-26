@@ -720,6 +720,79 @@ test "a large failure report transfers its allocations and handles allocation fa
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkLargeFailureReport, .{});
 }
 
+const NestedRows = []const []const u32;
+
+fn nestedSumBelow(rows: NestedRows, max: u64) bool {
+    var sum: u64 = 0;
+    for (rows) |row| {
+        for (row) |x| sum += x;
+    }
+    return sum < max;
+}
+
+const NestedContexts = struct {
+    const Limit = struct { max: u64 };
+    const Plain = *const fn (NestedRows) bool;
+
+    fn plain(rows: NestedRows) bool {
+        return nestedSumBelow(rows, 1000);
+    }
+
+    fn alwaysPasses(_: NestedRows) bool {
+        return true;
+    }
+
+    fn withVoid(_: void, _: *zigprop.Case, rows: NestedRows) !bool {
+        return nestedSumBelow(rows, 1000);
+    }
+
+    fn withValue(limit: Limit, _: *zigprop.Case, rows: NestedRows) !bool {
+        return nestedSumBelow(rows, limit.max);
+    }
+
+    fn withPointer(limit: *const Limit, _: *zigprop.Case, rows: NestedRows) !bool {
+        return nestedSumBelow(rows, limit.max);
+    }
+
+    // The context has the type `check` uses, but is not the property.
+    fn withFunction(f: Plain, _: *zigprop.Case, rows: NestedRows) !bool {
+        return f(rows) and nestedSumBelow(rows, 1000);
+    }
+
+    fn generate(ctx: *GenContext) anyerror!NestedRows {
+        return ctx.generate(NestedRows);
+    }
+};
+
+fn expectSameFailure(expected: zigprop.Report, result: anyerror!zigprop.Report) !void {
+    var actual = try result;
+    defer actual.deinit();
+    try std.testing.expect(actual == .failed);
+    try std.testing.expectEqual(expected.failed.origin.random, actual.failed.origin.random);
+    try std.testing.expectEqualSlices(Choice, expected.failed.choices, actual.failed.choices);
+    try std.testing.expectEqualSlices(Choice, expected.failed.shrunk_choices, actual.failed.shrunk_choices);
+    try std.testing.expectEqualStrings(expected.failed.original_value, actual.failed.original_value);
+    try std.testing.expectEqualStrings(expected.failed.shrunk_value, actual.failed.shrunk_value);
+}
+
+test "nested u32 slices report the same failure through every entry point and context type" {
+    const a = std.testing.allocator;
+    const C = NestedContexts;
+    const limit: C.Limit = .{ .max = 1000 };
+    // Each seed repeats, so `check` also replays its cached trace.
+    for ([_]u64{ 0, 0, 0, 7, 7, 7 }) |seed| {
+        const config: zigprop.Config = .{ .seed = seed };
+        var expected = try zigprop.check(a, NestedRows, C.plain, config);
+        defer expected.deinit();
+        try std.testing.expect(expected == .failed);
+        try expectSameFailure(expected, zigprop.checkWith(a, NestedRows, void, {}, null, C.withVoid, config));
+        try expectSameFailure(expected, zigprop.checkWith(a, NestedRows, C.Limit, limit, null, C.withValue, config));
+        try expectSameFailure(expected, zigprop.checkWith(a, NestedRows, *const C.Limit, &limit, null, C.withPointer, config));
+        try expectSameFailure(expected, zigprop.checkWith(a, NestedRows, C.Plain, C.alwaysPasses, null, C.withFunction, config));
+        try expectSameFailure(expected, zigprop.checkCustom(a, NestedRows, C.generate, C.plain, config));
+    }
+}
+
 test "v2.1: a boundary-class failure escapes the trap and shrinks to exactly 2^28" {
     // Regression: the failing sequence starts in the boundary class,
     // whose reachable set does not contain 2^28. P4 must re-express

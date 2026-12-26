@@ -3,14 +3,18 @@
 Property-based testing for Zig, built on integrated shrinking over
 recorded choice sequences.
 
-**Status: the latest release is v0.4.0.** v0.4 adds interactive draws —
-`case.generate(T)`, `case.index(n)`, `case.choose(E, enabled)` and
-`case.steps(max)` — so a property can draw values that depend on what
-it has already done, and model-based stateful testing is documented as
-a recipe on top of them. The public API only grows: nothing from v0.3
-is changed or removed, and `generator_version` stays 2. v0.3 settles
-the public API: the breaking
-changes below land in one go, and no further breaks are planned.
+**Status: the latest release is v0.5.0.** v0.5 makes search, shrinking
+and failure reports faster, and the `*OrError` wrappers now escape
+control bytes in the values they print. `generator_version` stays 2,
+so entries recorded by v0.4 still replay. `Report.Failed` can now keep
+its choices and displays in one shared allocation, so release them
+with `Report.deinit()` and not one by one. v0.4 added interactive
+draws — `case.generate(T)`, `case.index(n)`, `case.choose(E, enabled)`
+and `case.steps(max)` — so a property can draw values that depend on
+what it has already done, and model-based stateful testing is
+documented as a recipe on top of them. v0.3 settled the public API:
+the breaking changes below landed in one go, and no further breaks are
+planned.
 Every pre-registered validation target is met on all 10 registered
 seeds: Phase 0's T1/T2, v0.2's T3/T4, v0.3's T5–T9 and v0.4's T10–T14.
 The design notes that define them, and that "design v0.3 §…" style
@@ -54,8 +58,9 @@ The entry points:
   `case.allocator` is the attempt's arena.
 - `check(gpa, T, property, config)` and
   `checkCustom(gpa, T, generator, property, config)` are the simple
-  forms, with a plain `fn (T) bool` property. Their signatures are
-  unchanged from v0.2.
+  forms, with a plain `fn (T) bool` property. Calls written for v0.2
+  still compile. Since v0.5, `check` can inline an integer property
+  that is passed as a function; a function pointer works too.
 - Each of the three has an `*OrError` wrapper for test blocks:
   `checkOrError`, `checkCustomOrError` and `checkWithOrError`.
 - `forAll` is reserved and deliberately not defined.

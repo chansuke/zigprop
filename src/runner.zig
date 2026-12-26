@@ -1222,7 +1222,9 @@ fn run(
             } };
         }
         src.resetRandom(source.deriveSeed(config.seed, @intCast(attempt)));
-        const result = if (comptime T == []const []const u32)
+        // A cached replay calls the context itself, so other contexts must
+        // not reach it at comptime either. `reuse` alone is a runtime check.
+        const result = if (comptime T == []const []const u32 and Ctx == shrink_mod.BoolProperty(T).Ctx)
             if (reuse)
                 try evaluateCachedNested(T, Ctx, ctx, generator, property, &src, aa, config.limits, config.seed, attempt)
             else
