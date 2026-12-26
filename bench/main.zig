@@ -1,9 +1,9 @@
 //! Benchmark / profiling harness for zigprop's core.
 //!
 //! Run: `zig build bench` (full) or `zig build bench -Dsmoke` (CI).
-//! The harness measures the Source layer, which every generated value
-//! pays for: one recorded draw per choice. scripts/profile.sh runs it
-//! under `perf stat` when perf is available.
+//! Measures per-draw Source overhead and end-to-end checks with both
+//! successful runs and failures that require shrinking.
+//! scripts/profile.sh runs it under `perf stat` when perf is available.
 
 const std = @import("std");
 const zigprop = @import("zigprop");
@@ -63,6 +63,58 @@ fn benchDeriveSeed(io: std.Io, iterations: usize) !u64 {
     return @intCast(nowNs(io) - start);
 }
 
+fn passScalar(_: u32) bool {
+    return true;
+}
+
+fn passScalarObserved(x: u32) bool {
+    sink +%= x;
+    return true;
+}
+
+fn checkScalar(x: u32) bool {
+    return x < 1_000;
+}
+
+fn checkArray(xs: [256]u32) bool {
+    var sum: u64 = 0;
+    for (xs) |x| sum += x;
+    return sum < 100_000;
+}
+
+fn checkSlices(xs: []const []const u32) bool {
+    var sum: u64 = 0;
+    for (xs) |slice| {
+        for (slice) |x| sum += x;
+    }
+    return sum < 100_000;
+}
+
+fn benchCheck(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    comptime T: type,
+    comptime property: fn (T) bool,
+    comptime expected: std.meta.Tag(zigprop.Report),
+    iterations: usize,
+) !u64 {
+    const start = nowNs(io);
+    for (0..iterations) |i| {
+        var result = try zigprop.check(allocator, T, property, .{ .seed = @intCast(i % 5) });
+        defer result.deinit();
+        if (std.meta.activeTag(result) != expected) return error.UnexpectedBenchmarkOutcome;
+        switch (result) {
+            .passed => |passed| sink +%= passed.cases,
+            .failed => |failed| {
+                sink +%= failed.shrink_evaluations;
+                for (failed.shrunk_choices) |choice| sink = sink *% 31 +% choice.value;
+            },
+            .gave_up => unreachable,
+        }
+    }
+    return @intCast(nowNs(io) - start);
+}
+
 fn report(name: []const u8, iterations: usize, ns: u64) void {
     const per_op = @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(iterations));
     const ops_per_s = 1_000_000_000.0 / per_op;
@@ -81,5 +133,16 @@ pub fn main(init: std.process.Init) !void {
     report("range random full domain", n, try benchRangeRandomFullDomain(io, allocator, n));
     report("range replay bound=1000", n, try benchRangeReplay(io, allocator, n));
     report("deriveSeed", n, try benchDeriveSeed(io, n));
+    for ([_]std.mem.Allocator{ allocator, std.heap.smp_allocator }, [_][]const u8{ "page", "smp" }) |gpa, name| {
+        std.debug.print("check allocator {s}\n", .{name});
+        const passes: usize = if (smoke) 1 else 500;
+        const scalar_failures: usize = if (smoke) 1 else 100;
+        const collection_failures: usize = if (smoke) 1 else 8;
+        report("check pass u32", passes, try benchCheck(io, gpa, u32, passScalar, .passed, passes));
+        report("check pass u32 observed", passes, try benchCheck(io, gpa, u32, passScalarObserved, .passed, passes));
+        report("check shrink u32", scalar_failures, try benchCheck(io, gpa, u32, checkScalar, .failed, scalar_failures));
+        report("check shrink [256]u32", collection_failures, try benchCheck(io, gpa, [256]u32, checkArray, .failed, collection_failures));
+        report("check shrink [][]u32", collection_failures, try benchCheck(io, gpa, []const []const u32, checkSlices, .failed, collection_failures));
+    }
     std.debug.print("sink: {d}\n", .{sink});
 }
