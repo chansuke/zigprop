@@ -117,6 +117,7 @@ test "sorting sorts" {
     try zigprop.checkWithOrError(std.testing.allocator, []const u32, void, {}, null, sortsCorrectly, .{
         .regressions = file.entries,
         .regression_id = "sorting",
+        .fail_on_stale = true,
     });
 }
 ```
@@ -143,8 +144,10 @@ The wrappers print every stale entry. With
 `Config.fail_on_stale = true` (default `false`) they also return
 `error.StaleRegression` once the property passes.
 
-Known miss: a change inside a custom generator that keeps the same
-draw shape is not detected.
+The fingerprint checks structural compatibility. A change inside a
+custom generator that keeps the same draw shape can go undetected.
+For security-sensitive regressions, also keep a test that asserts
+the expected behavior on a concrete input.
 
 ### Drawing inside the property (v0.4, unreleased)
 
