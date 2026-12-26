@@ -344,8 +344,9 @@ fn printFailure(f: *const Report.Failed, config: Config) void {
         .returned_false => print("  failure: returned false\n", .{}),
         .returned_error => |err| print("  failure: returned error.{s}\n", .{@errorName(err)}),
     }
-    print("  original: {s}\n", .{f.original_value});
-    print("  shrunk:   {s} ({s}, {d} evaluations)\n", .{ f.shrunk_value, @tagName(f.shrink_outcome), f.shrink_evaluations });
+    const LogValue = std.fmt.Alt([]const u8, writeLogValue);
+    print("  original: {f}\n", .{LogValue{ .data = f.original_value }});
+    print("  shrunk:   {f} ({s}, {d} evaluations)\n", .{ LogValue{ .data = f.shrunk_value }, @tagName(f.shrink_outcome), f.shrink_evaluations });
     var drawn: std.Io.Writer.Allocating = .init(f.allocator);
     defer drawn.deinit();
     if (writeDrawn(&drawn.writer, f.shrunk_draws)) |_| {
@@ -361,6 +362,17 @@ fn printFailure(f: *const Report.Failed, config: Config) void {
     } else |err| {
         print("    (unavailable: error.{s})\n", .{@errorName(err)});
     }
+}
+
+fn writeLogValue(value: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    for (value, 0..) |byte, i| {
+        if (!std.ascii.isControl(byte)) continue;
+        try out.writeAll(value[start..i]);
+        try out.print("\\x{x:0>2}", .{byte});
+        start = i + 1;
+    }
+    try out.writeAll(value[start..]);
 }
 
 /// The `drawn:` section (design v0.4 D47): consecutive draws of one
@@ -379,7 +391,8 @@ pub fn writeDrawn(out: *std.Io.Writer, draws: []const Report.Failed.Drawn) !void
         if (step) |s| try out.print("    step {d}: ", .{s}) else try out.print("    ", .{});
         var j = i;
         while (j < draws.len and std.meta.eql(draws[j].step, step)) : (j += 1) {
-            try out.print("{s}{s}", .{ if (j == i) "" else ", ", draws[j].text });
+            if (j != i) try out.writeAll(", ");
+            try writeLogValue(draws[j].text, out);
         }
         const failed_here = if (last_stepped) |l| i <= l and l < j else false;
         try out.print("{s}\n", .{if (failed_here) "   <- failed here" else ""});

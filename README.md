@@ -82,6 +82,10 @@ regression entry to paste.
   cannot corrupt the reported value. A type that declares `format` is
   shown with `{f}`, anything else with `{any}`. `{any}` does not use
   the `format` of types nested inside the value.
+- The `*OrError` wrappers escape ASCII control bytes in displayed
+  values. They still print generated values and replay choices. For
+  tests that use sensitive data, use `check`, `checkCustom` or
+  `checkWith` and publish only diagnostics you have redacted.
 - Known limitation: errors returned by a **custom generator** are not
   failures. Apart from `error.InvalidGeneration`, which discards the
   case, they propagate out of `check` / `checkCustom` / `checkWith`
