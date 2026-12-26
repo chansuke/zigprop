@@ -115,16 +115,32 @@ fn propNoDraw(_: void, _: *zigprop.Case, _: void) anyerror!bool {
     return true;
 }
 
-/// Fails exactly one allocation (the `fail_at`-th) and lets every other
-/// one through. std's FailingAllocator fails every allocation from its
-/// index on, so the report's own copies would fail too and hide an OOM
-/// that the property path swallowed.
+/// A refused allocation. Since Zig 0.18, ArenaAllocator answers a refusal
+/// by asking again at once, from the same call, for the smaller exact
+/// fit. Both requests belong to one arena allocation, so a failure is
+/// injected into it only when both are refused.
+const Refused = struct {
+    len: usize,
+    alignment: std.mem.Alignment,
+    ra: usize,
+
+    fn retriedBy(refused: Refused, len: usize, alignment: std.mem.Alignment, ra: usize) bool {
+        return len < refused.len and alignment == refused.alignment and ra == refused.ra;
+    }
+};
+
+/// Fails exactly one allocation (the `fail_at`-th, with its exact-fit
+/// retry) and lets every other one through. std's FailingAllocator fails
+/// every allocation from its index on, so the report's own copies would
+/// fail too and hide an OOM that the property path swallowed.
 /// Disable in-place growth so the allocation indices do not depend on
 /// which size class or address the testing allocator picks on each run.
 const FailOnce = struct {
     child: std.mem.Allocator,
     fail_at: usize,
     count: usize = 0,
+    /// Set only until the next request.
+    refused: ?Refused = null,
 
     fn allocator(self: *FailOnce) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
@@ -133,7 +149,13 @@ const FailOnce = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *FailOnce = @ptrCast(@alignCast(ctx));
         defer self.count += 1;
-        if (self.count == self.fail_at) return null;
+        const previous = self.refused;
+        self.refused = null;
+        if (previous) |refused| if (refused.retriedBy(len, alignment, ra)) return null;
+        if (self.count == self.fail_at) {
+            self.refused = .{ .len = len, .alignment = alignment, .ra = ra };
+            return null;
+        }
         return self.child.rawAlloc(len, alignment, ra);
     }
 
@@ -175,11 +197,14 @@ test "case: out of memory while drawing in the property is an error, never a fai
     try testing.expectEqual(total, errors);
 }
 
-/// Fails the first allocation of at least `min_len` bytes only.
+/// Fails the first allocation of at least `min_len` bytes only, with its
+/// exact-fit retry.
 const FailFirstBig = struct {
     child: std.mem.Allocator,
     min_len: usize,
     failed: bool = false,
+    /// Set only until the next request.
+    refused: ?Refused = null,
 
     fn allocator(self: *FailFirstBig) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
@@ -187,8 +212,12 @@ const FailFirstBig = struct {
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *FailFirstBig = @ptrCast(@alignCast(ctx));
+        const previous = self.refused;
+        self.refused = null;
+        if (previous) |refused| if (refused.retriedBy(len, alignment, ra)) return null;
         if (!self.failed and len >= self.min_len) {
             self.failed = true;
+            self.refused = .{ .len = len, .alignment = alignment, .ra = ra };
             return null;
         }
         return self.child.rawAlloc(len, alignment, ra);
