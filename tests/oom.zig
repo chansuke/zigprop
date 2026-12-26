@@ -265,6 +265,16 @@ fn runCheckU32(a: std.mem.Allocator) anyerror!Outcome {
     return Outcome.of(r);
 }
 
+fn shortNestedSlice(rows: []const []const u32) bool {
+    return rows.len < 8;
+}
+
+fn runCheckNestedSlice(a: std.mem.Allocator) anyerror!Outcome {
+    var r = try zigprop.check(a, []const []const u32, shortNestedSlice, .{ .seed = 1, .max_cases = 20, .shrink_budget = budget });
+    defer r.deinit();
+    return Outcome.of(r);
+}
+
 fn runCheckJson(a: std.mem.Allocator) anyerror!Outcome {
     var r = try zigprop.check(a, Json, notList, .{ .seed = 1, .max_cases = 20, .shrink_budget = budget, .limits = json_limits });
     defer r.deinit();
@@ -315,6 +325,11 @@ fn runRegressionSlice(a: std.mem.Allocator) anyerror!Outcome {
 
 test "oom: check over []const u8 survives every allocation failure" {
     try expectOomSafe("check []const u8", runCheckSlice);
+}
+
+test "oom: check over a repeated nested slice survives every allocation failure" {
+    // The baseline populates the trace cache for the allocation sweep.
+    try expectOomSafe("check [][]u32", runCheckNestedSlice);
 }
 
 test "oom: checkWith over a recursive type survives every allocation failure" {

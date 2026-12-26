@@ -115,7 +115,7 @@ fn contains(comptime list: []const type, comptime T: type) bool {
 
 /// The types reachable from T by one or more edges (iterative DFS
 /// with a visited list; finite because the type graph is finite).
-fn reachableFrom(comptime T: type) []const type {
+pub fn reachableFrom(comptime T: type) []const type {
     comptime {
         @setEvalBranchQuota(quota);
         var visited: []const type = &.{};

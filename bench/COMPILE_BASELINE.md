@@ -22,3 +22,20 @@ The step's own duration in `--summary all` is 4 s (rounded).
 Detection check, run once: the same step against the c007748^ tree
 (v0.2.0, before the C1 fix) was cut off by `timeout 120` (exit code
 124; 2 min 6 s for the whole command).
+
+## Runtime recursion tracking
+
+Measured 2026-12-05 with Zig 0.17.1 on Linux x86_64, using
+`tests/compile_budget.zig` from the initial worktree and the optimized
+worktree. For each run, `zig test --test-no-exec` emitted the test binary
+with a fresh local cache, a shared warm global cache, and affinity to the
+same CPU. The benchmark times compilation only and includes one run per
+cell.
+
+| optimization mode | before | after | speedup |
+|---|---:|---:|---:|
+| Debug | 2.24 s | 1.12 s | 2.00× |
+| ReleaseFast | 62.69 s | 18.93 s | 3.31× |
+
+Peak ReleaseFast RSS went from 843,316 KiB to 368,400 KiB.
+The existing `zig build compile-budget` gate also passed.

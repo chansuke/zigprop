@@ -107,7 +107,7 @@ test "api surface: Report.Failed and Fingerprint fields" {
         "choices (required)",        "shrunk_choices (required)", "fingerprint (required)",
         "original_value (required)", "shrunk_value (required)",   "shrink_evaluations (required)",
         "shrink_outcome (required)", "regressions (required)",    "original_draws (defaulted)",
-        "shrunk_draws (defaulted)",  "reproduced (defaulted)",
+        "shrunk_draws (defaulted)",  "reproduced (defaulted)",    "payload_storage (defaulted)",
     }, comptime fieldSurface(zigprop.Report.Failed));
     try expectSurface("Fingerprint fields", &.{
         "type_hash (required)",        "max_len (required)",         "max_depth (required)",

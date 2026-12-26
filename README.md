@@ -82,6 +82,9 @@ regression entry to paste.
   cannot corrupt the reported value. A type that declares `format` is
   shown with `{f}`, anything else with `{any}`. `{any}` does not use
   the `format` of types nested inside the value.
+- Use `Report.deinit()` to release its choices and displays. The defaulted
+  `Report.Failed.payload_storage` field tracks a shared allocation for
+  those slices when the runner packs them together.
 - The `*OrError` wrappers escape ASCII control bytes in displayed
   values. They still print generated values and replay choices. For
   tests that use sensitive data, use `check`, `checkCustom` or

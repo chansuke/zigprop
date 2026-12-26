@@ -133,8 +133,9 @@ test "element budget turns nested expansion into InvalidGeneration" {
     for (&choices) |*c| c.* = .{ .bound = 0, .value = 32 };
     var src = Source.initReplay(std.testing.allocator, &choices, 100_000);
     defer src.deinit();
+    var no_alloc = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var ctx_state: GenState = undefined;
-    var ctx = zigprop.internal.genContextForTest(&ctx_state, &src, std.testing.allocator, .{ .max_total_elements = 4 });
+    var ctx = zigprop.internal.genContextForTest(&ctx_state, &src, no_alloc.allocator(), .{ .max_total_elements = 4 });
     try std.testing.expectError(error.InvalidGeneration, zigprop.generate([]const []const u8, &ctx));
 }
 

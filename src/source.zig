@@ -6,7 +6,45 @@
 //! re-runs generation, so every generator is written against `Source`.
 
 const std = @import("std");
+// zigprop-lint: allow(layer-order) builtin exposes compiler target flags and has no project dependencies.
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+
+pub const nested_integer_scratch_max_len = 64;
+
+/// Uses a caller-owned buffer for small traces and the supplied allocator
+/// for any storage that outgrows it.
+pub const TraceStorage = struct {
+    fixed: std.heap.FixedBufferAllocator,
+    backing: Allocator,
+
+    pub fn allocator(self: *TraceStorage) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *TraceStorage = @ptrCast(@alignCast(ctx));
+        return self.fixed.allocator().rawAlloc(len, alignment, ra) orelse
+            self.backing.rawAlloc(len, alignment, ra);
+    }
+
+    fn owner(ctx: *anyopaque, memory: []u8) Allocator {
+        const self: *TraceStorage = @ptrCast(@alignCast(ctx));
+        return if (self.fixed.ownsSlice(memory)) self.fixed.allocator() else self.backing;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+        return owner(ctx, memory).rawResize(memory, alignment, len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        return owner(ctx, memory).rawRemap(memory, alignment, len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        owner(ctx, memory).rawFree(memory, alignment, ra);
+    }
+};
 
 /// One recorded decision. Valid iff `bound == 0 or value < bound`;
 /// `bound == 0` is the sentinel for the full u64 domain (design §2, MF1).
@@ -14,6 +52,65 @@ pub const Choice = struct {
     bound: u64,
     value: u64,
 };
+
+/// Draw adapters for callers that do not record each draw separately.
+pub const ScalarRandom = scalarDraws(false);
+pub const CollectionRandom = scalarDraws(true);
+
+fn scalarDraws(comptime prefix_shift: bool) type {
+    return struct {
+        const Self = @This();
+        prng: std.Random.DefaultPrng,
+
+        pub inline fn init(seed: u64) Self {
+            return .{ .prng = .init(seed) };
+        }
+
+        pub inline fn range(self: *Self, bound: u64) u64 {
+            return if (bound == 0) self.prng.next() else randomBelow(&self.prng, bound);
+        }
+
+        pub inline fn index(self: *Self, bound: u64) u64 {
+            return self.range(bound);
+        }
+
+        pub inline fn rangeLogUniform(self: *Self, bits: u7) u64 {
+            // Both forms consume the same words. The prefix shift
+            // improves collection generation, while the single-sample
+            // path is faster with separate base and tail calculations.
+            if (prefix_shift) return randomLogUniform(&self.prng, bits);
+            const width = randomBelow(&self.prng, @as(u64, bits) + 1);
+            if (width == 0) return 0;
+            const shift: u6 = @intCast(width - 1);
+            const base = @as(u64, 1) << shift;
+            const word = self.prng.next();
+            return base + if (shift == 0) @as(u64, 0) else word >> @as(u6, @intCast(64 - @as(u7, shift)));
+        }
+    };
+}
+
+/// Match std.Random.uintLessThan while drawing whole words directly
+/// from DefaultPrng. Rejections must consume the same words as std.
+inline fn randomBelow(prng: *std.Random.DefaultPrng, bound: u64) u64 {
+    var product = std.math.mulWide(u64, prng.next(), bound);
+    if (@as(u64, @truncate(product)) < bound) {
+        @branchHint(.unlikely);
+        const threshold = (0 -% bound) % bound;
+        while (@as(u64, @truncate(product)) < threshold) {
+            product = std.math.mulWide(u64, prng.next(), bound);
+        }
+    }
+    return @truncate(product >> 64);
+}
+
+inline fn randomLogUniform(prng: *std.Random.DefaultPrng, bits: u7) u64 {
+    const width = randomBelow(prng, @as(u64, bits) + 1);
+    if (width == 0) return 0;
+    // Take a leading one followed by width - 1 random bits.
+    // Width one still consumes a word to preserve the random stream.
+    const prefixed = (prng.next() >> 1) | (1 << 63);
+    return prefixed >> @as(u6, @intCast(64 - width));
+}
 
 /// A structural annotation of the recorded sequence (design v0.3 §3.2,
 /// D18): the positions `[start, end)` of one slice element or of one
@@ -71,9 +168,7 @@ pub const Limits = struct {
     /// Maximum number of draws for one case.
     max_draws: usize = 100_000,
     /// Maximum nesting depth of recursive occurrences (design
-    /// v0.2 §3.4). Must not exceed gen.max_depth_cap (the comptime
-    /// unfolding cap); the runner rejects larger values as
-    /// InvalidConfig.
+    /// v0.2 §3.4). The runner rejects values above gen.max_depth_cap.
     max_depth: usize = 8,
 };
 
@@ -151,22 +246,68 @@ pub fn genContextForTest(state: *GenState, src: *Source, allocator: Allocator, l
 /// These constants are part of zigprop's reproducibility contract; the
 /// meta tests pin the exact outputs.
 pub fn deriveSeed(seed: u64, attempt: u64) u64 {
-    var z = seed +% attempt *% 0x9E37_79B9_7F4A_7C15;
-    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
-    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
-    return z ^ (z >> 31);
+    return mixSeedWords(seed +% attempt *% seed_step);
+}
+
+pub const seed_step: u64 = 0x9E37_79B9_7F4A_7C15;
+
+inline fn seedLane(comptime Word: type, comptime value: u64) Word {
+    return if (Word == u64) value else @splat(value);
+}
+
+inline fn multiplySeedWords(input: anytype, comptime multiplier: u64) @TypeOf(input) {
+    const Word = @TypeOf(input);
+    if (comptime Word == u64 or builtin.cpu.arch != .x86_64 or
+        !std.Target.x86.featureSetHas(builtin.cpu.features, .avx2))
+    {
+        return input *% seedLane(Word, multiplier);
+    }
+
+    // The low halves need a widening multiply. The two cross products
+    // contribute only their low 32 bits, so one packed multiply can do both.
+    const Dword = @Vector(2 * @typeInfo(Word).vector.len, u32);
+    const low: u32 = @truncate(multiplier);
+    const high: u32 = @truncate(multiplier >> 32);
+    const cross_multipliers: Dword = @bitCast(seedLane(Word, (@as(u64, low) << 32) | high));
+    // Cross products affect only the upper dword of each result.
+    const cross: Word = @bitCast(@as(Dword, @bitCast(input)) *% cross_multipliers);
+    const low_product = (input & seedLane(Word, 0xffffffff)) *% seedLane(Word, low);
+    const upper = (cross & seedLane(Word, 0xffffffff00000000)) +% (cross << seedLane(Word, 32));
+    return low_product +% upper;
+}
+
+pub inline fn mixSeedFirstRound(input: anytype) @TypeOf(input) {
+    const Word = @TypeOf(input);
+    return multiplySeedWords(input ^ (input >> seedLane(Word, 30)), 0xBF58_476D_1CE4_E5B9);
+}
+
+pub inline fn finishSeedMix(first: anytype) @TypeOf(first) {
+    const Word = @TypeOf(first);
+    const second = multiplySeedWords(first ^ (first >> seedLane(Word, 27)), 0x94D0_49BB_1331_11EB);
+    return second ^ (second >> seedLane(Word, 31));
+}
+
+pub inline fn mixSeedWords(input: anytype) @TypeOf(input) {
+    return finishSeedMix(mixSeedFirstRound(input));
 }
 
 /// A source of choices, in random mode or replay mode.
 ///
-/// Every draw is recorded (normalized, semantic value) into `recorded`, so
-/// an attempt's consumed sequence can be stored, replayed and shrunk.
+/// Normal generation and shrinking record every draw's normalized
+/// value so a consumed sequence can be stored and replayed. Display
+/// replays only consume the existing sequence.
 /// Recording failures never corrupt the sequence silently: they are kept in
 /// `sticky_error` and checked by the runner at attempt boundaries (MF9).
 pub const Source = struct {
     mode: Mode,
     allocator: Allocator,
     recorded: std.ArrayList(Choice) = .empty,
+    /// A shared lower bound on the three parallel arrays' capacities.
+    record_capacity: usize = 0,
+    /// The runner can estimate storage for a built-in nested integer value.
+    reserve_integer_rows: bool = false,
+    /// A built-in nested integer search can defer element spans until shrinking.
+    omit_element_spans: bool = false,
     /// Canonical comparison key per recorded choice (design §4.1/§6,
     /// v2.1). Defaults to the choice value; integer generation annotates
     /// a pair with the generated value's rank so shrink acceptance
@@ -194,6 +335,22 @@ pub const Source = struct {
     const Mode = union(enum) {
         random: std.Random.DefaultPrng,
         replay: []const Choice,
+        replay_values: []const u64,
+        replay_parts: ReplayParts,
+        replay_display: []const Choice,
+    };
+
+    const ReplayParts = struct {
+        parts: []const []const Choice,
+        offset: usize = 0,
+
+        fn remaining(self: *ReplayParts) []const Choice {
+            while (self.parts.len != 0 and self.offset == self.parts[0].len) {
+                self.parts = self.parts[1..];
+                self.offset = 0;
+            }
+            return if (self.parts.len == 0) &.{} else self.parts[0][self.offset..];
+        }
     };
 
     pub fn initRandom(allocator: Allocator, derived_seed: u64, max_draws: usize) Source {
@@ -210,6 +367,48 @@ pub const Source = struct {
             .allocator = allocator,
             .max_draws = max_draws,
         };
+    }
+
+    pub fn initDisplayReplay(allocator: Allocator, choices: []const Choice, max_draws: usize) Source {
+        return .{
+            .mode = .{ .replay_display = choices },
+            .allocator = allocator,
+            .max_draws = max_draws,
+        };
+    }
+
+    pub fn initReplayValues(allocator: Allocator, values: []const u64, max_draws: usize) Source {
+        return .{
+            .mode = .{ .replay_values = values },
+            .allocator = allocator,
+            .max_draws = max_draws,
+        };
+    }
+
+    pub fn resetRandom(self: *Source, derived_seed: u64) void {
+        self.reset(.{ .random = std.Random.DefaultPrng.init(derived_seed) });
+    }
+
+    pub fn resetReplayValues(self: *Source, values: []const u64) void {
+        self.reset(.{ .replay_values = values });
+    }
+
+    pub fn resetReplayParts(self: *Source, parts: []const []const Choice) void {
+        self.reset(.{ .replay_parts = .{ .parts = parts } });
+    }
+
+    fn reset(self: *Source, mode: Mode) void {
+        self.mode = mode;
+        self.recorded.clearRetainingCapacity();
+        self.recorded_keys.clearRetainingCapacity();
+        self.recorded_skip.clearRetainingCapacity();
+        self.recorded_spans.clearRetainingCapacity();
+        self.recorded_draws.clearRetainingCapacity();
+        self.pos = 0;
+        self.exhausted = false;
+        self.limit_exceeded = false;
+        self.sticky_error = null;
+        self.draws = 0;
     }
 
     pub fn deinit(self: *Source) void {
@@ -237,6 +436,7 @@ pub const Source = struct {
     /// recorded choice, key or skip (design v0.3 D18). A storage
     /// failure is kept as the sticky error, like a recording failure.
     pub fn beginSpan(self: *Source, info: Span.Info) usize {
+        if (self.mode == .replay_display or (self.omit_element_spans and info == .element)) return no_span;
         const start = self.recorded.items.len;
         self.recorded_spans.append(self.allocator, .{ .start = start, .end = start, .info = info }) catch |err| {
             if (self.sticky_error == null) self.sticky_error = err;
@@ -253,17 +453,113 @@ pub const Source = struct {
     }
 
     fn record(self: *Source, choice: Choice) void {
-        self.recorded.append(self.allocator, choice) catch |err| {
-            if (self.sticky_error == null) self.sticky_error = err;
-            return;
+        if (self.recorded.items.len == self.record_capacity) {
+            @branchHint(.unlikely);
+            self.ensureRecordCapacity(self.recorded.items.len + 1) catch |err| {
+                if (self.sticky_error == null) self.sticky_error = err;
+                return;
+            };
+        }
+        self.recorded.appendAssumeCapacity(choice);
+        self.recorded_keys.appendAssumeCapacity(choice.value);
+        self.recorded_skip.appendAssumeCapacity(false);
+    }
+
+    fn ensureRecordCapacity(self: *Source, len: usize) Allocator.Error!void {
+        try self.recorded.ensureTotalCapacity(self.allocator, len);
+        try self.recorded_keys.ensureTotalCapacity(self.allocator, len);
+        try self.recorded_skip.ensureTotalCapacity(self.allocator, len);
+        self.record_capacity = @min(self.recorded.capacity, self.recorded_keys.capacity, self.recorded_skip.capacity);
+    }
+
+    /// Reserve room after recording the outer length of a nested slice.
+    /// The estimate is optional. Recording grows the arrays on demand.
+    pub fn reserveIntegerRows(self: *Source, rows: usize, elements: usize) void {
+        const choices = self.recorded.items.len +| rows +| (2 *| elements);
+        if (choices > self.record_capacity) self.ensureRecordCapacity(choices) catch return;
+        if (!self.omit_element_spans) self.recorded_spans.ensureTotalCapacity(self.allocator, rows +| elements) catch {};
+    }
+
+    pub const TraceBatch = struct {
+        choices: []Choice,
+        keys: []u64,
+        skips: []bool,
+    };
+
+    inline fn reserveTraceBatch(self: *Source, count: usize) Allocator.Error!TraceBatch {
+        const end = self.recorded.items.len + count;
+        if (end > self.record_capacity) self.ensureRecordCapacity(end) catch |err| {
+            self.sticky_error = err;
+            return err;
         };
-        self.recorded_keys.append(self.allocator, choice.value) catch |err| {
-            if (self.sticky_error == null) self.sticky_error = err;
-            return;
+        return .{
+            .choices = self.recorded.addManyAsSliceAssumeCapacity(count),
+            .keys = self.recorded_keys.addManyAsSliceAssumeCapacity(count),
+            .skips = self.recorded_skip.addManyAsSliceAssumeCapacity(count),
         };
-        self.recorded_skip.append(self.allocator, false) catch |err| {
-            if (self.sticky_error == null) self.sticky_error = err;
+    }
+
+    /// Reserve a run of random draws. The caller samples the PRNG and
+    /// initializes every trace slot without rechecking the draw budget.
+    pub fn randomBatch(self: *Source, count: usize) Allocator.Error!?TraceBatch {
+        if (self.mode != .random or self.sticky_error != null or self.limit_exceeded or count > self.max_draws - self.draws) return null;
+        const trace = try self.reserveTraceBatch(count);
+        self.draws += count;
+        return trace;
+    }
+
+    pub const ReplayBatch = struct {
+        input: union(enum) {
+            values: []const u64,
+            choices: []const Choice,
+        },
+        trace: ?TraceBatch,
+    };
+
+    /// Reserve trace slots for a run of draws whose bounds are known to
+    /// the generator. The caller fills every slot, padding absent raw
+    /// values with zero. Use scalar draws at the draw-limit boundary.
+    pub fn replayBatch(self: *Source, count: usize) Allocator.Error!?ReplayBatch {
+        if (self.sticky_error != null or self.limit_exceeded or count > self.max_draws - self.draws) return null;
+        const consumed: usize, const input: @FieldType(ReplayBatch, "input") = switch (self.mode) {
+            .replay_values => |raw| blk: {
+                const n = @min(count, raw.len - self.pos);
+                break :blk .{ n, .{ .values = raw[self.pos..][0..n] } };
+            },
+            .replay_display => |raw| blk: {
+                const n = @min(count, raw.len - self.pos);
+                break :blk .{ n, .{ .choices = raw[self.pos..][0..n] } };
+            },
+            .replay_parts => |*parts| blk: {
+                const raw = parts.remaining();
+                // A batch spanning a splice uses the scalar replay path.
+                if (count > raw.len and parts.parts.len > 1) return null;
+                const n = @min(count, raw.len);
+                break :blk .{ n, .{ .choices = raw[0..n] } };
+            },
+            else => return null,
         };
+        const trace = if (self.mode != .replay_display) try self.reserveTraceBatch(count) else null;
+        if (self.mode == .replay_parts) self.mode.replay_parts.offset += consumed;
+        self.pos += consumed;
+        self.draws += count;
+        if (consumed < count) self.exhausted = true;
+        return .{
+            .input = input,
+            .trace = trace,
+        };
+    }
+
+    pub fn recordElementRun(self: *Source, length_pos: usize, start: usize, count: usize, width: usize) Allocator.Error!void {
+        if (self.omit_element_spans) return;
+        const spans = self.recorded_spans.addManyAsSlice(self.allocator, count) catch |err| {
+            self.sticky_error = err;
+            return err;
+        };
+        for (spans, 0..) |*span, i| {
+            const pos = start + i * width;
+            span.* = .{ .start = pos, .end = pos + width, .info = .{ .element = .{ .length_pos = length_pos } } };
+        }
     }
 
     /// Annotates the two recorded choices starting at `start` as one
@@ -327,16 +623,12 @@ pub const Source = struct {
         moderate_float: ModerateFloat,
     };
 
-    fn sample(r: std.Random, bound: u64, sampler: Sampler) u64 {
+    fn sample(prng: *std.Random.DefaultPrng, bound: u64, sampler: Sampler) u64 {
         switch (sampler) {
-            .uniform => return if (bound == 0) r.int(u64) else r.intRangeLessThan(u64, 0, bound),
-            .log_uniform => |bits| {
-                const w = r.intRangeAtMost(u64, 0, bits);
-                if (w == 0) return 0;
-                const base = @as(u64, 1) << @intCast(w - 1);
-                return base + r.intRangeLessThan(u64, 0, base);
-            },
+            .uniform => return if (bound == 0) prng.next() else randomBelow(prng, bound),
+            .log_uniform => |bits| return randomLogUniform(prng, bits),
             .moderate_float => |p| {
+                const r = prng.random();
                 const sign = r.intRangeLessThan(u64, 0, 2);
                 const e = r.intRangeAtMost(i32, p.e_min, p.e_max);
                 const mant = r.intRangeLessThan(u64, 0, @as(u64, 1) << p.mant_bits);
@@ -356,17 +648,31 @@ pub const Source = struct {
         }
         if (self.draws > self.max_draws) {
             self.limit_exceeded = true;
-            self.record(.{ .bound = bound, .value = 0 });
+            if (self.mode != .replay_display) self.record(.{ .bound = bound, .value = 0 });
             return 0;
         }
         const value: u64 = switch (self.mode) {
-            .random => |*prng| sample(prng.random(), bound, sampler),
-            .replay => |choices| blk: {
+            .random => |*prng| sample(prng, bound, sampler),
+            inline .replay, .replay_values, .replay_display => |choices, mode| blk: {
                 if (self.pos >= choices.len) {
+                    self.exhausted = true;
+                    if (mode == .replay_display) return 0;
+                    break :blk 0;
+                }
+                const raw = if (mode == .replay_values) choices[self.pos] else choices[self.pos].value;
+                self.pos += 1;
+                const normalized = if (bound == 0) raw else raw % bound;
+                if (mode == .replay_display) return normalized;
+                break :blk normalized;
+            },
+            .replay_parts => |*parts| blk: {
+                const remaining = parts.remaining();
+                if (remaining.len == 0) {
                     self.exhausted = true;
                     break :blk 0;
                 }
-                const raw = choices[self.pos].value;
+                const raw = remaining[0].value;
+                parts.offset += 1;
                 self.pos += 1;
                 break :blk if (bound == 0) raw else raw % bound;
             },
@@ -402,6 +708,38 @@ pub const Source = struct {
     }
 };
 
+test "scalar and recorded sampling match the standard random stream" {
+    const allocator = std.testing.allocator;
+    const bounds = [_]u64{ 0, 1, 2, 3, 7, 256, 1000, 1 << 63, (1 << 63) + 1, std.math.maxInt(u64) };
+    for ([_]u64{ 0, 1, 42, std.math.maxInt(u64) }) |seed| {
+        var reference = std.Random.DefaultPrng.init(seed);
+        const random = reference.random();
+        var scalar = ScalarRandom.init(seed);
+        var collection = CollectionRandom.init(seed);
+        var recorded = Source.initRandom(allocator, seed, 8192);
+        defer recorded.deinit();
+
+        for (0..256) |i| {
+            for (bounds) |bound| {
+                const expected = if (bound == 0) random.int(u64) else random.uintLessThan(u64, bound);
+                try std.testing.expectEqual(expected, scalar.range(bound));
+                try std.testing.expectEqual(expected, collection.range(bound));
+                try std.testing.expectEqual(expected, recorded.range(bound));
+                try std.testing.expectEqual(Choice{ .bound = bound, .value = expected }, recorded.recorded.items[recorded.recorded.items.len - 1]);
+            }
+            const bits: u7 = @intCast(1 + i % 64);
+            const width = random.intRangeAtMost(u64, 0, bits);
+            const expected = if (width == 0) 0 else blk: {
+                const base = @as(u64, 1) << @intCast(width - 1);
+                break :blk base + random.uintLessThan(u64, base);
+            };
+            try std.testing.expectEqual(expected, scalar.rangeLogUniform(bits));
+            try std.testing.expectEqual(expected, collection.rangeLogUniform(bits));
+            try std.testing.expectEqual(expected, recorded.rangeLogUniform(bits));
+        }
+    }
+}
+
 test "deriveSeed fixed values" {
     // Pinned by specification (design §5); computed from the constants in
     // deriveSeed. Changing these outputs breaks seed reproducibility.
@@ -431,6 +769,30 @@ test "draw limit marks the attempt as exceeded" {
     try std.testing.expect(!src.limit_exceeded);
     try std.testing.expectEqual(@as(u64, 0), src.range(10));
     try std.testing.expect(src.limit_exceeded);
+}
+
+test "reset starts a fresh attempt and reuses trace storage" {
+    const seed = deriveSeed(1, 0);
+    var src = Source.initRandom(std.testing.allocator, seed, 2);
+    defer src.deinit();
+    const first = src.range(10);
+    _ = src.index(0);
+    const recorded = src.recorded.items.ptr;
+    _ = src.beginSpan(.{ .element = .{ .length_pos = 0 } });
+
+    src.resetReplayValues(&.{23});
+    try std.testing.expectEqual(@as(u64, 3), src.range(10));
+    try std.testing.expectEqual(@as(u64, 0), src.range(10));
+    try std.testing.expectEqual(@as(u64, 0), src.range(10));
+    try std.testing.expect(src.exhausted and src.limit_exceeded);
+    try std.testing.expectEqual(@as(usize, 1), src.pos);
+
+    src.resetRandom(seed);
+    try std.testing.expectEqual(first, src.range(10));
+    try std.testing.expect(src.recorded.items.ptr == recorded);
+    try std.testing.expectEqual(@as(usize, 0), src.recorded_spans.items.len);
+    try std.testing.expectEqual(@as(usize, 0), src.pos);
+    try std.testing.expect(!src.exhausted and !src.limit_exceeded and src.sticky_error == null);
 }
 
 test "length stays within the inclusive bound" {
