@@ -2246,13 +2246,13 @@ pub fn main(init: std.process.Init) !void {
     defer below.deinit(allocator);
     for (lines) |l| {
         printRatio(l.label, l.ok, n);
-        if (belowThreshold(l.ok, n)) try below.print(allocator, "{s}{s} ({d}.{d}%)", .{ if (below.items.len > 0) ", " else "", l.label[0..std.mem.indexOfScalar(u8, l.label, ' ').?], l.ok * 1000 / n / 10, l.ok * 1000 / n % 10 });
+        if (belowThreshold(l.ok, n)) try below.print(allocator, "{s}{s} ({d}.{d}%)", .{ if (below.items.len > 0) ", " else "", l.label[0..std.mem.indexOfScalar(u8, l.label, ' ').?], l.ok * 1000 / n / 10, (l.ok * 1000 / n) % 10 });
     }
     for (rows) |r| {
         const label = try std.fmt.allocPrint(allocator, "T8 {s}", .{r.name});
         defer allocator.free(label);
         printRatio(label, r.ok, n);
-        if (belowThreshold(r.ok, n)) try below.print(allocator, "{s}T8 {s} ({d}.{d}%)", .{ if (below.items.len > 0) ", " else "", r.name, r.ok * 1000 / n / 10, r.ok * 1000 / n % 10 });
+        if (belowThreshold(r.ok, n)) try below.print(allocator, "{s}T8 {s} ({d}.{d}%)", .{ if (below.items.len > 0) ", " else "", r.name, r.ok * 1000 / n / 10, (r.ok * 1000 / n) % 10 });
     }
     // Amendment A4: T10 minimality, T11 minimality and agreement with the
     // generator form, each T12 row (counted on minimal entries), T14
@@ -2266,13 +2266,13 @@ pub fn main(init: std.process.Init) !void {
     };
     for (v04_lines) |l| {
         printRatio(l.label, l.ok, n);
-        if (belowThreshold(l.ok, n)) try below.print(allocator, "{s}{s} ({d}.{d}%)", .{ if (below.items.len > 0) ", " else "", l.label[0..std.mem.indexOf(u8, l.label, " (").?], l.ok * 1000 / n / 10, l.ok * 1000 / n % 10 });
+        if (belowThreshold(l.ok, n)) try below.print(allocator, "{s}{s} ({d}.{d}%)", .{ if (below.items.len > 0) ", " else "", l.label[0..std.mem.indexOf(u8, l.label, " (").?], l.ok * 1000 / n / 10, (l.ok * 1000 / n) % 10 });
     }
     for (t12_row_names, t12) |name, ok| {
         const label = try std.fmt.allocPrint(allocator, "T12 {s}", .{name});
         defer allocator.free(label);
         printRatio(label, ok, n);
-        if (belowThreshold(ok, n)) try below.print(allocator, "{s}T12 {s} ({d}.{d}%)", .{ if (below.items.len > 0) ", " else "", name[0..3], ok * 1000 / n / 10, ok * 1000 / n % 10 });
+        if (belowThreshold(ok, n)) try below.print(allocator, "{s}T12 {s} ({d}.{d}%)", .{ if (below.items.len > 0) ", " else "", name[0..3], ok * 1000 / n / 10, (ok * 1000 / n) % 10 });
     }
     // Printed ratios that never open an issue (A4).
     printRatio("T10 P5-off minimal (measurement, no issue)", t10.off_min, n);
