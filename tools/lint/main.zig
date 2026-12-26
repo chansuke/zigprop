@@ -536,6 +536,12 @@ fn lessSource(_: void, a: repo_rules.SourceFile, b: repo_rules.SourceFile) bool 
     return std.mem.lessThan(u8, a.path, b.path);
 }
 
+/// Zig 0.18 passes `io` to `Walker.deinit`; 0.17 does not.
+fn closeWalker(io: std.Io, walker: *std.Io.Dir.Walker) void {
+    const takes_io = @typeInfo(@TypeOf(std.Io.Dir.Walker.deinit)).@"fn".param_types.len == 2;
+    if (takes_io) walker.deinit(io) else walker.deinit();
+}
+
 /// Adds every file and directory under `<root>/<sub>` to `paths` (as
 /// `<sub>/<rel>`, hidden components such as .lake and .zig-cache skipped)
 /// and, when `zig_files` is given, reads every .zig file into it. A
@@ -547,7 +553,7 @@ fn walkTree(io: std.Io, arena: Allocator, root: []const u8, sub: []const u8, pat
     };
     defer dir.close(io);
     var walker = try dir.walk(arena);
-    defer walker.deinit();
+    defer closeWalker(io, &walker);
     while (try walker.next(io)) |entry| {
         if (isHidden(entry.path)) continue;
         const rel = try std.fmt.allocPrint(arena, "{s}/{s}", .{ sub, entry.path });
@@ -647,7 +653,7 @@ pub fn main(init: std.process.Init) !void {
     defer src_dir.close(io);
     var paths: std.ArrayList([]const u8) = .empty;
     var walker = try src_dir.walk(arena);
-    defer walker.deinit();
+    defer closeWalker(io, &walker);
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
         try paths.append(arena, try arena.dupe(u8, entry.path));
