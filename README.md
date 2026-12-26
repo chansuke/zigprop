@@ -152,7 +152,7 @@ custom generator that keeps the same draw shape can go undetected.
 For security-sensitive regressions, also keep a test that asserts
 the expected behavior on a concrete input.
 
-### Drawing inside the property (v0.4, unreleased)
+### Drawing inside the property (v0.4)
 
 A property can draw more values while it runs, so a later draw can
 depend on what earlier steps did. The draws land in the same choice
@@ -310,10 +310,9 @@ unchanged.
 
 ## Development
 
-Run the tests with `zig build test` (152 tests) and the validation
-targets with `zig build validation` (T1–T9e, then v0.4's T10–T14). Formatting is checked
-with
-`zig fmt --check src tests bench validation build.zig build.zig.zon`.
+Run the tests with `zig build test` and the validation targets with
+`zig build validation` (T1–T9e, then v0.4's T10–T14). Check the
+formatting with `zig build fmt-check`.
 
 For a release, wait for the CI push run on `main` for the release
 commit to succeed before pushing the version tag. To retry an
