@@ -136,6 +136,41 @@ found 0%, T10-B2 minimal 100%, T14 P5-off minimal 1%, T13
 `reproduced == false` 99%. The nightly job runs these rows on Actions;
 its 2026-12-25 run printed the same ratios.
 
+## v0.5 validation record (release tree, 2026-12-26)
+
+v0.5 adds no validation target and no generator change
+(`generator_version` stays 2). It changes how values are sampled,
+replayed, shrunk and reported, so this record compares it with v0.4.0.
+All runs are local, on x86-64 Linux with Zig 0.17.1.
+
+- `zig build validation` (seeds 0–9): every gate of T1–T14 is met, and
+  the output is byte-identical to v0.4.0 (26248 bytes).
+- The Amendment A4 sweep (seeds 10–109) is also byte-identical to
+  v0.4.0 (182311 bytes), with `sweep-below-threshold: none`.
+- Reports: a one-off program, not in the tree, ran both versions over
+  22 types (integers, floats, `bool`, enums, optionals, arrays, slices,
+  nested slices, structs, unions and recursive types). It used 200
+  seeds for 11 scalar types and 40 for the others, each seed twice,
+  with `max_cases = 40` and `shrink_budget = 300`. Each seed went
+  through `check` with a function and with a function pointer,
+  `checkWith` with a property that draws, and a replay of the entry
+  `check` had found. The hash over a weight computed from every
+  property input, the choices, displays, draws, fingerprints, origins
+  and evaluation counts was the same for all 22 types.
+- That program found a compile error that the test suite had missed:
+  `checkWith` and `checkCustom` on `[]const []const u32` did not
+  compile after the trace cache was added, although they did in
+  v0.4.0. `tests/meta4.zig` "nested u32 slices report the same failure
+  through every entry point and context type" now covers it. No
+  released version has the error.
+- Time per check against v0.4.0, median of 5 runs on one CPU of a
+  machine that was also running other work, SMP allocator, a new seed
+  for every check: passing `u32` 30×, passing `[]const u8` 4.8×,
+  shrinking `u32` 90×, `[256]u32` 452× and `[]const []const u32` 69×
+  faster. The larger ratios in `bench/BASELINE.md` repeat five seeds,
+  which the caches for repeated seeds favour. Other types were not
+  timed.
+
 ## Layers
 
 - **Unit / meta tests** (`zig build test`, CI: ci.yml) — the
