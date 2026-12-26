@@ -133,8 +133,8 @@ the generator form 100%, each T12 row 97% (counted on minimal
 entries), T14 minimal with P5 on 100%, `sweep-below-threshold: none`.
 Printed without an issue condition: T10 P5-off minimal 89%, T10-B1
 found 0%, T10-B2 minimal 100%, T14 P5-off minimal 1%, T13
-`reproduced == false` 99%. The nightly job has not run these rows on
-Actions yet.
+`reproduced == false` 99%. The nightly job runs these rows on Actions;
+its 2026-12-25 run printed the same ratios.
 
 ## Layers
 
@@ -268,16 +268,16 @@ Actions yet.
   A swallowed failure that leaves the result unchanged is not detected.
 - The GitHub Actions workflows ran for the first time on
   2026-11-19, after the repository went public: CI and Formal
-  verification both passed (the Benchmarks workflow is on-demand
-  and has not run yet). Actions are pinned by full commit SHA.
+  verification both passed. The Benchmarks workflow runs on demand and
+  on pushes to `main` that touch the sources, the benchmarks or the
+  build files. Actions are pinned by full commit SHA.
 - Cross-platform behaviour: macOS runs in CI (a macos-latest job,
   green at the v0.3.0 release). 32-bit `usize`: ci.yml has a
   non-blocking `test-32bit` job (`zig build test -Dtarget=x86-linux`)
-  that has not run on Actions yet. Locally (2026-11-20, zig 0.17.1) all
-  17 x86-linux test binaries compile, after two `u64`-into-`usize`
-  fixes (`src/shrink.zig` `passChunks`, `tests/meta10.zig`), but this
-  machine cannot run 32-bit executables at all (each binary, like a
-  trivial test, exits with SIGILL), so no 32-bit test has run.
+  that runs the tests and passes on Actions. Getting there took two
+  `u64`-into-`usize` fixes (`src/shrink.zig` `passChunks`,
+  `tests/meta10.zig`). Only `zig build test` runs on 32-bit; the
+  validation targets do not.
 - The v2.1 acceptance rule (key sequences, P4 re-expression) is only
   partly mirrored formally. Lean proves shortlex well-founded
   (`shortlex_wf`) and the measure (key shortlex, pairs outside
