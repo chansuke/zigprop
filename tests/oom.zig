@@ -1,21 +1,26 @@
-//! Allocation failure at every point (verification pipeline plan §2-4
-//! (d)). Each case runs once without failures (the baseline), then once
-//! per allocation index twice: with `std.testing.FailingAllocator` failing
-//! that allocation and every later one, and with `OneFailure` failing it
-//! alone. Every run must either return `error.OutOfMemory` or give the
-//! baseline's result (`Outcome.eql`: variant, origin, choices, shrunk
-//! choices, `Failure` by `Failure.eql`, evaluations, shrink outcome). Any
-//! other result means an allocation failure was swallowed and turned into
-//! a different outcome (a discard, `passed`, `gave_up`, a different
-//! counterexample or error). `std.testing.allocator` reports leaks at the
-//! end of each test.
+//! Allocator failure at every point (verification pipeline plan §2-4
+//! (d)). Each case runs once on `std.testing.allocator` (the baseline),
+//! then again under every fault below. `std.testing.allocator` reports
+//! leaks at the end of each test.
 //!
-//! Injection surface: only `alloc` calls fail. `OneFailure` passes
-//! `resize` and `remap` through to its child, and FailingAllocator's
-//! `resize_fail_index` stays at its default `maxInt(usize)`, so a code
-//! path taken only when a resize or remap fails is not exercised.
+//! - Failed `alloc`: once per allocation index, failing that allocation
+//!   and every later one, then failing it alone. Both sweeps run twice:
+//!   with `resize` and `remap` passed through, and with every one of them
+//!   refused, which adds the allocations made only after a refusal. A run
+//!   returns `error.OutOfMemory` or the baseline's result.
+//! - Refused `resize` or `remap`: once per request index, in the same two
+//!   ways. A refusal is not running out of memory, so a run must give the
+//!   baseline's result.
+//! - Moving `remap`: every request succeeds at a new address, so a
+//!   pointer kept into the old memory is a use after free. A run must
+//!   give the baseline's result.
 //!
-//! `zig build test` runs four cases (`oom_options.full = false`);
+//! Results are compared by `Outcome.eql` over everything a Report shows.
+//! Any other result means a failure was swallowed and turned into a
+//! different outcome (a discard, `passed`, `gave_up`, a different
+//! counterexample, error or display).
+//!
+//! `zig build test` runs the smaller cases (`oom_options.full = false`);
 //! `zig build oom-full` runs every case below.
 
 const std = @import("std");
@@ -30,6 +35,8 @@ const Tag = std.meta.Tag(zigprop.Report);
 /// evaluation count and outcome. A swallowed allocation failure during
 /// search moves the attempt; during shrinking it rejects a candidate and
 /// changes the path, even when the shrunk minimum is the same.
+/// `details` holds the rest of the report as text: a payload packed or
+/// moved wrongly changes it while the choices stay the same.
 const Outcome = struct {
     tag: Tag,
     origin: u64 = 0,
@@ -39,6 +46,10 @@ const Outcome = struct {
     failure: ?zigprop.Failure = null,
     evaluations: usize = 0,
     outcome: ?zigprop.ShrinkOutcome = null,
+    details: []u8 = &.{},
+    /// How the report's payload was stored. Not part of `eql`: it depends
+    /// on whether the allocator could grow the original choices.
+    one_allocation: bool = false,
 
     fn values(choices: []const zigprop.Choice) ![]u64 {
         const out = try std.testing.allocator.alloc(u64, choices.len);
@@ -46,11 +57,31 @@ const Outcome = struct {
         return out;
     }
 
+    fn detailsOf(f: *const zigprop.Report.Failed) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+        try w.print("original {s}\nshrunk {s}\n", .{ f.original_value, f.shrunk_value });
+        for ([_][]const zigprop.Choice{ f.choices, f.shrunk_choices }) |choices| {
+            try w.writeAll("bounds");
+            for (choices) |c| try w.print(" {d}", .{c.bound});
+            try w.writeAll("\n");
+        }
+        for ([_][]const zigprop.Report.Failed.Drawn{ f.original_draws, f.shrunk_draws }) |draws| {
+            try w.writeAll("draws\n");
+            for (draws) |d| try w.print("{?d} {s}\n", .{ d.step, d.text });
+        }
+        try w.print("reproduced {any}\n{any}\n{any}\n", .{ f.reproduced, f.fingerprint, f.regressions });
+        return out.toOwnedSlice();
+    }
+
     fn of(report: zigprop.Report) !Outcome {
         return switch (report) {
             .failed => |f| blk: {
                 const original = try values(f.choices);
                 errdefer std.testing.allocator.free(original);
+                const shrunk = try values(f.shrunk_choices);
+                errdefer std.testing.allocator.free(shrunk);
                 break :blk .{
                     .tag = .failed,
                     .origin = switch (f.origin) {
@@ -59,10 +90,12 @@ const Outcome = struct {
                     },
                     .from_regression = f.origin == .regression,
                     .original = original,
-                    .shrunk = try values(f.shrunk_choices),
+                    .shrunk = shrunk,
                     .failure = f.failure,
                     .evaluations = f.shrink_evaluations,
                     .outcome = f.shrink_outcome,
+                    .details = try detailsOf(&f),
+                    .one_allocation = f.payload_storage != null,
                 };
             },
             else => .{ .tag = std.meta.activeTag(report) },
@@ -72,12 +105,14 @@ const Outcome = struct {
     fn deinit(o: Outcome) void {
         std.testing.allocator.free(o.original);
         std.testing.allocator.free(o.shrunk);
+        std.testing.allocator.free(o.details);
     }
 
     fn eql(a: Outcome, b: Outcome) bool {
         return a.tag == b.tag and a.origin == b.origin and a.from_regression == b.from_regression and
             std.mem.eql(u64, a.original, b.original) and std.mem.eql(u64, a.shrunk, b.shrunk) and
-            sameFailure(a.failure, b.failure) and a.evaluations == b.evaluations and a.outcome == b.outcome;
+            sameFailure(a.failure, b.failure) and a.evaluations == b.evaluations and a.outcome == b.outcome and
+            std.mem.eql(u8, a.details, b.details);
     }
 
     fn sameFailure(a: ?zigprop.Failure, b: ?zigprop.Failure) bool {
@@ -88,92 +123,170 @@ const Outcome = struct {
 
 const Run = *const fn (std.mem.Allocator) anyerror!Outcome;
 
-/// Fails exactly one allocation, the one at `fail_index`, and lets every
-/// later one succeed. `std.testing.FailingAllocator` keeps failing after
-/// its index, so a swallowed failure is always followed by one that
-/// propagates and the swallow stays invisible; with one transient
-/// failure, a swallowed one shows up as a different Report.
-const OneFailure = struct {
-    child: std.mem.Allocator,
-    fail_index: usize,
-    index: usize = 0,
-    induced: bool = false,
+/// Which requests of one kind fail, by index. Failing from an index on
+/// hides a swallowed failure, because a later one still propagates; with
+/// `only`, the swallowed one shows up as a different Report.
+const Fail = union(enum) {
+    never,
+    from: usize,
+    only: usize,
 
-    fn allocator(self: *OneFailure) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    fn hits(self: Fail, index: usize) bool {
+        return switch (self) {
+            .never => false,
+            .from => |i| index >= i,
+            .only => |i| index == i,
+        };
+    }
+};
+
+/// Counts `alloc` calls and `resize`/`remap` calls separately and fails
+/// the chosen ones. A request the child refuses by itself is counted too.
+const FaultyAllocator = struct {
+    child: std.mem.Allocator = std.testing.allocator,
+    alloc: Fail = .never,
+    resize: Fail = .never,
+    /// Serve every `remap` that is not refused from new memory.
+    move: bool = false,
+    allocs: usize = 0,
+    resizes: usize = 0,
+    moved: usize = 0,
+    failed_alloc: bool = false,
+    refused_resize: bool = false,
+
+    fn allocator(self: *FaultyAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = rawAlloc, .resize = rawResize, .remap = rawRemap, .free = rawFree } };
     }
 
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *OneFailure = @ptrCast(@alignCast(ctx));
-        defer self.index += 1;
-        if (self.index == self.fail_index) {
-            self.induced = true;
+    fn rawAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *FaultyAllocator = @ptrCast(@alignCast(ctx));
+        defer self.allocs += 1;
+        if (self.alloc.hits(self.allocs)) {
+            self.failed_alloc = true;
             return null;
         }
         return self.child.rawAlloc(len, alignment, ret_addr);
     }
 
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *OneFailure = @ptrCast(@alignCast(ctx));
+    fn refuses(self: *FaultyAllocator) bool {
+        defer self.resizes += 1;
+        if (!self.resize.hits(self.resizes)) return false;
+        self.refused_resize = true;
+        return true;
+    }
+
+    fn rawResize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *FaultyAllocator = @ptrCast(@alignCast(ctx));
+        if (self.refuses()) return false;
         return self.child.rawResize(memory, alignment, new_len, ret_addr);
     }
 
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *OneFailure = @ptrCast(@alignCast(ctx));
-        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    fn rawRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *FaultyAllocator = @ptrCast(@alignCast(ctx));
+        if (self.refuses()) return null;
+        if (!self.move) return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        const new = self.child.rawAlloc(new_len, alignment, ret_addr) orelse return null;
+        const kept = @min(memory.len, new_len);
+        @memcpy(new[0..kept], memory[0..kept]);
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.moved += 1;
+        return new;
     }
 
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *OneFailure = @ptrCast(@alignCast(ctx));
+    fn rawFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *FaultyAllocator = @ptrCast(@alignCast(ctx));
         self.child.rawFree(memory, alignment, ret_addr);
     }
 };
 
-const Mode = enum { from_index_on, only_index };
+/// Runs `run` under `faults` and compares it with the baseline.
+/// `error.OutOfMemory` is accepted only after a failed `alloc`.
+fn expectBaseline(name: []const u8, run: Run, baseline: Outcome, faults: *FaultyAllocator) !void {
+    const got = run(faults.allocator()) catch |err| {
+        if (err == error.OutOfMemory and faults.failed_alloc) return;
+        std.debug.print("{s} (alloc {any}, resize {any}, move {}): unexpected error {s}\n", .{ name, faults.alloc, faults.resize, faults.move, @errorName(err) });
+        return err;
+    };
+    defer got.deinit();
+    if (got.eql(baseline)) return;
+    std.debug.print("{s} (alloc {any}, resize {any}, move {}): the result changed\n", .{ name, faults.alloc, faults.resize, faults.move });
+    for ([_]Outcome{ got, baseline }, [_][]const u8{ "got", "expected" }) |o, label| {
+        std.debug.print("{s} {s} origin {d} shrunk {any} evals {d}\n{s}", .{ label, @tagName(o.tag), o.origin, o.shrunk, o.evaluations, o.details });
+    }
+    return error.TestUnexpectedResult;
+}
 
-/// Runs `run` once per allocation index in `mode`; returns how many
-/// indices were covered.
-fn sweep(name: []const u8, run: Run, baseline: Outcome, mode: Mode) !usize {
-    var fail_index: usize = 0;
-    while (true) : (fail_index += 1) {
-        var sticky = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        var one: OneFailure = .{ .child = std.testing.allocator, .fail_index = fail_index };
-        const a = switch (mode) {
-            .from_index_on => sticky.allocator(),
-            .only_index => one.allocator(),
+const Kind = enum {
+    from,
+    only,
+
+    fn at(kind: Kind, index: usize) Fail {
+        return switch (kind) {
+            .from => .{ .from = index },
+            .only => .{ .only = index },
         };
-        const induced = struct {
-            fn f(m: Mode, s: *std.testing.FailingAllocator, o: *OneFailure) bool {
-                return switch (m) {
-                    .from_index_on => s.has_induced_failure,
-                    .only_index => o.induced,
-                };
-            }
-        }.f;
-        const got = run(a) catch |err| {
-            if (err == error.OutOfMemory and induced(mode, &sticky, &one)) continue;
-            std.debug.print("{s} ({s}): allocation {d}: unexpected error {s}\n", .{ name, @tagName(mode), fail_index, @errorName(err) });
-            return err;
-        };
-        defer got.deinit();
-        if (!got.eql(baseline)) {
-            std.debug.print("{s} ({s}): allocation failure {d} was swallowed: got {s} origin {d} shrunk {any} evals {d}, expected {s} origin {d} shrunk {any} evals {d}\n", .{ name, @tagName(mode), fail_index, @tagName(got.tag), got.origin, got.shrunk, got.evaluations, @tagName(baseline.tag), baseline.origin, baseline.shrunk, baseline.evaluations });
-            return error.TestUnexpectedResult;
-        }
+    }
+};
+
+/// Fails every `alloc` index in turn; returns how many there were.
+fn sweepAllocs(name: []const u8, run: Run, baseline: Outcome, kind: Kind, resize: Fail) !usize {
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        var faults: FaultyAllocator = .{ .alloc = kind.at(index), .resize = resize };
+        try expectBaseline(name, run, baseline, &faults);
         // Past the last allocation: every failure point was covered.
-        if (!induced(mode, &sticky, &one)) return fail_index;
+        if (!faults.failed_alloc) return index;
     }
 }
 
-fn expectOomSafe(name: []const u8, run: Run) !void {
+/// Refuses every `resize`/`remap` index in turn; returns how many there were.
+fn sweepResizes(name: []const u8, run: Run, baseline: Outcome, kind: Kind) !usize {
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        var faults: FaultyAllocator = .{ .resize = kind.at(index) };
+        try expectBaseline(name, run, baseline, &faults);
+        if (!faults.refused_resize) return index;
+    }
+}
+
+/// How many requests the sweeps failed, and how many were moved.
+const Points = struct { allocs: usize, resizes: usize, moved: usize };
+
+fn expectOomSafe(name: []const u8, run: Run) !Points {
     const baseline = try run(std.testing.allocator);
     defer baseline.deinit();
-    const points = try sweep(name, run, baseline, .from_index_on);
-    _ = try sweep(name, run, baseline, .only_index);
-    // Path evidence: the baseline is a failure, so shrinking ran under
-    // every failure point, and at least one allocation was failed.
+    // The baseline is a failure, so shrinking ran under every fault.
     try std.testing.expectEqual(Tag.failed, baseline.tag);
-    try std.testing.expect(points > 0);
+
+    const allocs = try sweepAllocs(name, run, baseline, .from, .never);
+    _ = try sweepAllocs(name, run, baseline, .only, .never);
+    _ = try sweepAllocs(name, run, baseline, .from, .{ .from = 0 });
+    _ = try sweepAllocs(name, run, baseline, .only, .{ .from = 0 });
+    const resizes = try sweepResizes(name, run, baseline, .from);
+    _ = try sweepResizes(name, run, baseline, .only);
+    var moving: FaultyAllocator = .{ .move = true };
+    try expectBaseline(name, run, baseline, &moving);
+
+    try std.testing.expect(allocs > 0);
+    return .{ .allocs = allocs, .resizes = resizes, .moved = moving.moved };
+}
+
+/// For a report larger than the staging buffer. The faults must decide
+/// how its payload is stored, so that both the grown allocation and the
+/// separate ones were compared with the baseline.
+fn expectLargeReportOomSafe(name: []const u8, run: Run) !void {
+    const points = try expectOomSafe(name, run);
+    try std.testing.expect(points.resizes > 0);
+    try std.testing.expect(points.moved > 0);
+
+    var moving: FaultyAllocator = .{ .move = true };
+    const grown = try run(moving.allocator());
+    defer grown.deinit();
+    try std.testing.expect(grown.one_allocation);
+    var refusing: FaultyAllocator = .{ .resize = .{ .from = 0 } };
+    const separate = try run(refusing.allocator());
+    defer separate.deinit();
+    try std.testing.expect(!separate.one_allocation);
 }
 
 // ---------------------------------------------------------------------
@@ -235,6 +348,14 @@ fn drawsInProperty(ctx: *const Ctx, case: *zigprop.Case, _: void) anyerror!bool 
     return xs.len < ctx.limit;
 }
 
+/// A custom generator that allocates in the case arena itself.
+fn evenBytes(ctx: *zigprop.GenContext) anyerror![]const u8 {
+    const xs = try ctx.generate([]const u8);
+    const out = try ctx.allocator.alloc(u8, xs.len);
+    for (xs, out) |x, *o| o.* = x & 0xfe;
+    return out;
+}
+
 const ctx3: Ctx = .{ .limit = 3 };
 const budget = 40;
 
@@ -275,6 +396,30 @@ fn runCheckNestedSlice(a: std.mem.Allocator) anyerror!Outcome {
     return Outcome.of(r);
 }
 
+fn shorterThan40(xs: []const u8) bool {
+    return xs.len < 40;
+}
+
+/// More choices than the staging buffer holds: the report grows its copy
+/// of the original choices or falls back to separate allocations.
+fn runCheckLongSlice(a: std.mem.Allocator) anyerror!Outcome {
+    var r = try zigprop.check(a, []const u8, shorterThan40, .{ .seed = 1, .max_cases = 60, .shrink_budget = budget, .limits = .{ .max_len = 128 } });
+    defer r.deinit();
+    return Outcome.of(r);
+}
+
+fn fewerThan30Rows(rows: []const []const u32) bool {
+    return rows.len < 30;
+}
+
+/// As above, but the built-in nested path hands the recorded buffer
+/// itself to the report instead of a copy.
+fn runCheckManyRows(a: std.mem.Allocator) anyerror!Outcome {
+    var r = try zigprop.check(a, []const []const u32, fewerThan30Rows, .{ .seed = 1, .max_cases = 60, .shrink_budget = budget, .limits = .{ .max_len = 40 } });
+    defer r.deinit();
+    return Outcome.of(r);
+}
+
 fn runCheckJson(a: std.mem.Allocator) anyerror!Outcome {
     var r = try zigprop.check(a, Json, notList, .{ .seed = 1, .max_cases = 20, .shrink_budget = budget, .limits = json_limits });
     defer r.deinit();
@@ -300,14 +445,34 @@ fn runCheckWithDraws(a: std.mem.Allocator) anyerror!Outcome {
     return Outcome.of(r);
 }
 
-/// The OrError wrapper: only the error is observable, so the outcome
+fn runCheckCustom(a: std.mem.Allocator) anyerror!Outcome {
+    var r = try zigprop.checkCustom(a, []const u8, evenBytes, shortSlice, .{ .seed = 1, .max_cases = 20, .shrink_budget = budget });
+    defer r.deinit();
+    return Outcome.of(r);
+}
+
+/// The OrError wrappers: only the error is observable, so the outcome
 /// is the variant it maps to (`error.PropertyFailed` for a failure).
-fn runCheckWithOrErrorTree(a: std.mem.Allocator) anyerror!Outcome {
-    zigprop.checkWithOrError(a, Tree, *const Ctx, &ctx3, null, leafOnlyWith, .{ .seed = 1, .max_cases = 20, .shrink_budget = budget, .limits = tree_limits }) catch |err| {
+/// Printing the report allocates too; a failure there shortens the text
+/// and must not change the error.
+fn orErrorOutcome(result: anyerror!void) anyerror!Outcome {
+    result catch |err| {
         if (err == error.PropertyFailed) return .{ .tag = .failed };
         return err;
     };
     return .{ .tag = .passed };
+}
+
+fn runCheckOrError(a: std.mem.Allocator) anyerror!Outcome {
+    return orErrorOutcome(zigprop.checkOrError(a, []const u8, shortSlice, .{ .seed = 1, .max_cases = 20, .shrink_budget = budget }));
+}
+
+fn runCheckCustomOrError(a: std.mem.Allocator) anyerror!Outcome {
+    return orErrorOutcome(zigprop.checkCustomOrError(a, []const u8, evenBytes, shortSlice, .{ .seed = 1, .max_cases = 20, .shrink_budget = budget }));
+}
+
+fn runCheckWithOrErrorTree(a: std.mem.Allocator) anyerror!Outcome {
+    return orErrorOutcome(zigprop.checkWithOrError(a, Tree, *const Ctx, &ctx3, null, leafOnlyWith, .{ .seed = 1, .max_cases = 20, .shrink_budget = budget, .limits = tree_limits }));
 }
 
 /// The regression replay path: the entry fails, so shrinking starts
@@ -321,27 +486,54 @@ fn runRegressionSlice(a: std.mem.Allocator) anyerror!Outcome {
     return Outcome.of(r);
 }
 
+/// A stale entry before the failing one: the report owns a copy of the
+/// stale list.
+const stale_entries = [_]zigprop.Regression{
+    .{ .id = "oom", .gen_version = zigprop.generator_version + 1, .choices = &.{} },
+    slice_entry[0],
+};
+
+fn runRegressionStale(a: std.mem.Allocator) anyerror!Outcome {
+    var r = try zigprop.check(a, []const u8, shortSlice, .{ .max_cases = 5, .shrink_budget = budget, .regressions = &stale_entries, .regression_id = "oom" });
+    defer r.deinit();
+    if (r == .failed) try std.testing.expectEqual(@as(usize, 1), r.failed.regressions.stale.len);
+    return Outcome.of(r);
+}
+
 // ---------------------------------------------------------------------
 
 test "oom: check over []const u8 survives every allocation failure" {
-    try expectOomSafe("check []const u8", runCheckSlice);
+    _ = try expectOomSafe("check []const u8", runCheckSlice);
 }
 
 test "oom: check over a repeated nested slice survives every allocation failure" {
     // The baseline populates the trace cache for the allocation sweep.
-    try expectOomSafe("check [][]u32", runCheckNestedSlice);
+    _ = try expectOomSafe("check [][]u32", runCheckNestedSlice);
+}
+
+test "oom: a report larger than the staging buffer survives every allocator failure" {
+    try expectLargeReportOomSafe("check long []const u8", runCheckLongSlice);
+    try expectLargeReportOomSafe("check many [][]u32 rows", runCheckManyRows);
+}
+
+test "oom: checkCustom survives every allocation failure" {
+    _ = try expectOomSafe("checkCustom []const u8", runCheckCustom);
+}
+
+test "oom: a report with a stale entry survives every allocation failure" {
+    _ = try expectOomSafe("check []const u8 with a stale entry", runRegressionStale);
 }
 
 test "oom: checkWith over a recursive type survives every allocation failure" {
-    try expectOomSafe("checkWith Tree", runCheckWithTree);
+    _ = try expectOomSafe("checkWith Tree", runCheckWithTree);
 }
 
 test "oom: a property error survives every allocation failure with the same error" {
-    try expectOomSafe("checkWith []const u8 returning errors", runCheckWithSliceError);
+    _ = try expectOomSafe("checkWith []const u8 returning errors", runCheckWithSliceError);
 }
 
 test "oom: a property that draws survives every allocation failure" {
-    try expectOomSafe("checkWith void drawing in the property", runCheckWithDraws);
+    _ = try expectOomSafe("checkWith void drawing in the property", runCheckWithDraws);
 }
 
 test "oom: outcomes that differ only in the property's error are not equal" {
@@ -356,10 +548,12 @@ test "oom: outcomes that differ only in the property's error are not equal" {
 
 test "oom (full): every entry point, the regression path and small max_depth recursive types" {
     if (!options.full) return error.SkipZigTest;
-    try expectOomSafe("check Tree", runCheckTree);
-    try expectOomSafe("check u32", runCheckU32);
-    try expectOomSafe("check Json", runCheckJson);
-    try expectOomSafe("checkWith []const u8", runCheckWithSlice);
-    try expectOomSafe("checkWithOrError Tree", runCheckWithOrErrorTree);
-    try expectOomSafe("check []const u8 regression replay", runRegressionSlice);
+    _ = try expectOomSafe("check Tree", runCheckTree);
+    _ = try expectOomSafe("check u32", runCheckU32);
+    _ = try expectOomSafe("check Json", runCheckJson);
+    _ = try expectOomSafe("checkWith []const u8", runCheckWithSlice);
+    _ = try expectOomSafe("checkOrError []const u8", runCheckOrError);
+    _ = try expectOomSafe("checkCustomOrError []const u8", runCheckCustomOrError);
+    _ = try expectOomSafe("checkWithOrError Tree", runCheckWithOrErrorTree);
+    _ = try expectOomSafe("check []const u8 regression replay", runRegressionSlice);
 }
