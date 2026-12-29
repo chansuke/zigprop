@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(extra_tests).step);
     }
 
-    // Allocation failure at every point (tests/oom.zig): two cases in
+    // Allocator failure at every point (tests/oom.zig): the quiet cases in
     // `zig build test`, every case in `zig build oom-full` (nightly).
     const oom_full_step = b.step("oom-full", "Run tests/oom.zig over every type and entry point (not part of verify)");
     for ([_]bool{ false, true }) |full| {
