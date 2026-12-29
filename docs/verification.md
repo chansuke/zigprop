@@ -175,6 +175,13 @@ All runs are local, on x86-64 Linux with Zig 0.17.1.
 
 - **Unit / meta tests** (`zig build test`, CI: ci.yml) — the
   implementation as written, on every push.
+- **Regression workflow** (`zig build e2e`, part of `zig build test`) —
+  a user's test file with five planted bugs, `tests/e2e/workflow.zig`,
+  run as its own binary. The build pastes the entries it prints into
+  `regressions.zon`, recompiles, and requires the same failures from
+  the entries. With the bugs fixed, the same entries must pass without
+  being stale. It covers `checkOrError`, `checkCustomOrError` and
+  `checkWithOrError` on one or two types each, with the default seed.
 - **Lean** (`formal/lean`, CI: formal.yml) — the arithmetic core
   (normalization, zigzag, shortlex, the v2.1 measure) as
   mathematics, independent of the implementation. Core-only Lean, no Mathlib; CI runs an axiom

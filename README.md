@@ -317,7 +317,9 @@ unchanged.
 
 Run the tests with `zig build test` and the validation targets with
 `zig build validation` (T1–T9e, then v0.4's T10–T14). Check the
-formatting with `zig build fmt-check`.
+formatting with `zig build fmt-check`. `zig build e2e`, which
+`zig build test` includes, finds failures, pastes the printed entries
+and replays them.
 
 For a release, wait for the CI push run on `main` for the release
 commit to succeed before pushing the version tag. To retry an
