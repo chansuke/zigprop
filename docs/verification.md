@@ -293,21 +293,25 @@ All runs are local, on x86-64 Linux with Zig 0.17.1.
   usage) and replay exhaustion interplay are only partially tested.
 - OOM: `tests/oom.zig` fails each `alloc` call of a run in turn, both
   from that point on and as a single transient failure, and requires
-  `error.OutOfMemory` or the result of the run without failures
-  (variant, origin, choices, shrunk choices, the `Failure` compared with
-  `Failure.eql`, so a property error must keep its name, evaluations,
-  shrink outcome), with no leaks. Only `alloc` fails: `resize` and
-  `remap` always pass through to the child allocator, so a path taken
-  only when they fail is not exercised. `zig build test` covers `check`
-  on `[]const u8`, `checkWith` on a recursive type, and `checkWith` on
-  `[]const u8` with a property that fails by returning one of two
-  errors; `zig build oom-full`
-  adds `check` on a recursive type, `u32` and a recursive union,
-  `checkWith` on `[]const u8`, `checkWithOrError`, and the regression
-  replay path. Each case is one seed with small limits and budget, so
-  other sizes, seeds, custom generators and the remaining entry points
-  (`checkCustom`, `checkOrError`, `checkCustomOrError`) are not covered.
-  A swallowed failure that leaves the result unchanged is not detected.
+  `error.OutOfMemory` or the result of the run without failures, with
+  no leaks. The result is everything the report shows: the variant,
+  origin, choices, the `Failure` compared with `Failure.eql`,
+  evaluations, shrink outcome, displays, draws, fingerprint and
+  regression summary. The same sweep runs again with every `resize` and
+  `remap` refused. Each `resize` and `remap` request is also refused in
+  turn, and one run moves the memory on every `remap`; neither may
+  change the result or return an error. `zig build test` covers `check`
+  on `[]const u8` and `[]const []const u32`, including reports larger
+  than the staging buffer, `checkCustom`, `checkWith` on
+  a recursive type, with a property that returns errors and with one
+  that draws, and a report with a stale entry; `zig build oom-full` adds
+  `check` on a recursive type, `u32` and a recursive union, `checkWith`
+  on `[]const u8`, the three `OrError` wrappers, and the regression
+  replay path. Each case is one failing run with one seed, small limits
+  and a small budget, so other sizes and seeds, and runs that pass or
+  give up, are not covered. For the `OrError` wrappers only the returned
+  error is compared, not the printed text. A swallowed failure that
+  leaves the result unchanged is not detected.
 - The GitHub Actions workflows ran for the first time on
   2026-11-19, after the repository went public: CI and Formal
   verification both passed. The Benchmarks workflow runs on demand and
