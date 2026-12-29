@@ -57,6 +57,37 @@ pub fn build(b: *std.Build) void {
         (if (full) oom_full_step else test_step).dependOn(&b.addRunArtifact(oom_tests).step);
     }
 
+    // The regression workflow from a user's side (tests/e2e/): find the
+    // failures, paste the printed entries, recompile and replay them, then
+    // fix the bugs. Part of `zig build test`.
+    const e2e_step = b.step("e2e", "Find failures, paste the printed regression entries, replay them, then fix the bugs");
+    const e2e_driver = b.addExecutable(.{
+        .name = "zigprop-e2e",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/e2e/driver.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const found = e2eRun(b, mod, b.path("tests/regressions.zon"), false).captureStdErr(.{});
+    const run_paste = b.addRunArtifact(e2e_driver);
+    run_paste.addArg("paste");
+    run_paste.addFileArg(found);
+    run_paste.addFileArg(b.path("tests/regressions.zon"));
+    const pasted = run_paste.addOutputFileArg("regressions.zon");
+    const replayed = e2eRun(b, mod, pasted, false).captureStdErr(.{});
+    const run_compare = b.addRunArtifact(e2e_driver);
+    run_compare.addArg("compare");
+    run_compare.addFileArg(found);
+    run_compare.addFileArg(replayed);
+    run_compare.addArg("5"); // the tests in tests/e2e/workflow.zig
+    run_compare.expectExitCode(0);
+    e2e_step.dependOn(&run_compare.step);
+    e2e_step.dependOn(&e2eRun(b, mod, pasted, true).step);
+    // README: a pasted entry keeps the file fmt-clean.
+    e2e_step.dependOn(&b.addFmt(.{ .paths = &.{pasted}, .check = true }).step);
+    test_step.dependOn(e2e_step);
+
     // Benchmark / profiling harness (bench/main.zig). Both the harness
     // and the library module it measures are ReleaseFast, regardless of
     // the global -Doptimize setting.
@@ -198,6 +229,33 @@ pub fn build(b: *std.Build) void {
     const verify_full_step = b.step("verify-full", "Run everything the ubuntu CI job runs (verify plus compile-budget)");
     verify_full_step.dependOn(verify_step);
     verify_full_step.dependOn(compile_budget_step);
+}
+
+/// Compiles tests/e2e/workflow.zig next to `regressions` and runs it. The
+/// tests must fail unless `fixed`.
+fn e2eRun(b: *std.Build, zigprop: *std.Build.Module, regressions: std.Build.LazyPath, fixed: bool) *std.Build.Step.Run {
+    const project = b.addWriteFiles();
+    _ = project.addCopyFile(regressions, "regressions.zon");
+    const stage = b.addOptions();
+    stage.addOption(bool, "fixed", fixed);
+    const tests = b.addTest(.{
+        .name = "e2e",
+        .root_module = b.createModule(.{
+            .root_source_file = project.addCopyFile(b.path("tests/e2e/workflow.zig"), "workflow.zig"),
+            .target = zigprop.resolved_target,
+            .optimize = zigprop.optimize,
+            .imports = &.{
+                .{ .name = "zigprop", .module = zigprop },
+                .{ .name = "stage", .module = stage.createModule() },
+            },
+        }),
+    });
+    // Not addRunArtifact: that runs the tests over the build server's
+    // protocol, which reports the expected failures as build errors.
+    const run = std.Build.Step.Run.create(b, if (fixed) "run e2e (fixed)" else "run e2e (failures expected)");
+    run.addArtifactArg(tests);
+    run.expectExitCode(if (fixed) 0 else 1);
+    return run;
 }
 
 /// `git show <rev>:<path>`, as a file.
