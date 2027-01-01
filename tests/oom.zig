@@ -36,7 +36,10 @@ const Tag = std.meta.Tag(zigprop.Report);
 /// search moves the attempt; during shrinking it rejects a candidate and
 /// changes the path, even when the shrunk minimum is the same.
 /// `details` holds the rest of the report as text: a payload packed or
-/// moved wrongly changes it while the choices stay the same.
+/// moved wrongly changes it while the choices stay the same. For a run
+/// that passed or gave up it holds the case and discard counts and the
+/// regression summary, which a swallowed failure changes while the
+/// variant stays the same.
 const Outcome = struct {
     tag: Tag,
     origin: u64 = 0,
@@ -75,8 +78,17 @@ const Outcome = struct {
         return out.toOwnedSlice();
     }
 
+    fn ofSearch(tag: Tag, cases: usize, discards: usize, regressions: zigprop.RegressionSummary) !Outcome {
+        return .{
+            .tag = tag,
+            .details = try std.fmt.allocPrint(std.testing.allocator, "cases {d}\ndiscards {d}\n{any}\n", .{ cases, discards, regressions }),
+        };
+    }
+
     fn of(report: zigprop.Report) !Outcome {
         return switch (report) {
+            .passed => |p| ofSearch(.passed, p.cases, p.discards, p.regressions),
+            .gave_up => |g| ofSearch(.gave_up, g.cases, g.discards, g.regressions),
             .failed => |f| blk: {
                 const original = try values(f.choices);
                 errdefer std.testing.allocator.free(original);
@@ -98,7 +110,6 @@ const Outcome = struct {
                     .one_allocation = f.payload_storage != null,
                 };
             },
-            else => .{ .tag = std.meta.activeTag(report) },
         };
     }
 
@@ -252,11 +263,15 @@ fn sweepResizes(name: []const u8, run: Run, baseline: Outcome, kind: Kind) !usiz
 /// How many requests the sweeps failed, and how many were moved.
 const Points = struct { allocs: usize, resizes: usize, moved: usize };
 
+/// The baseline is a failure, so shrinking runs under every fault.
 fn expectOomSafe(name: []const u8, run: Run) !Points {
+    return expectOomSafeAs(.failed, name, run);
+}
+
+fn expectOomSafeAs(tag: Tag, name: []const u8, run: Run) !Points {
     const baseline = try run(std.testing.allocator);
     defer baseline.deinit();
-    // The baseline is a failure, so shrinking ran under every fault.
-    try std.testing.expectEqual(Tag.failed, baseline.tag);
+    try std.testing.expectEqual(tag, baseline.tag);
 
     const allocs = try sweepAllocs(name, run, baseline, .from, .never);
     _ = try sweepAllocs(name, run, baseline, .only, .never);
@@ -451,6 +466,145 @@ fn runCheckCustom(a: std.mem.Allocator) anyerror!Outcome {
     return Outcome.of(r);
 }
 
+// Runs that pass or give up. Each one also discards, because a swallowed
+// failure is most likely to come out as one discard more.
+
+/// Few enough elements that some slices run out of them and are
+/// discarded, and enough that the recorded choices outgrow the fixed buffer.
+const tight_limits: zigprop.Limits = .{ .max_len = 64, .max_total_elements = 48 };
+
+fn anySlice(_: []const u8) bool {
+    return true;
+}
+
+fn expectDiscards(r: zigprop.Report) !void {
+    switch (r) {
+        .passed => |p| try std.testing.expect(p.discards > 0),
+        .gave_up => |g| try std.testing.expect(g.cases > 0 and g.discards > 0),
+        .failed => return error.TestUnexpectedResult,
+    }
+}
+
+fn runPassSlice(a: std.mem.Allocator) anyerror!Outcome {
+    var r = try zigprop.check(a, []const u8, anySlice, .{ .seed = 1, .max_cases = 12, .limits = tight_limits });
+    defer r.deinit();
+    try expectDiscards(r);
+    return Outcome.of(r);
+}
+
+fn runGaveUpSlice(a: std.mem.Allocator) anyerror!Outcome {
+    var r = try zigprop.check(a, []const u8, anySlice, .{ .seed = 1, .max_cases = 100, .max_discards = 4, .limits = tight_limits });
+    defer r.deinit();
+    try expectDiscards(r);
+    return Outcome.of(r);
+}
+
+fn anyNestedSlice(_: []const []const u32) bool {
+    return true;
+}
+
+/// Enough rows to outgrow the fixed buffers; smaller values never allocate.
+fn runPassNestedSlice(a: std.mem.Allocator) anyerror!Outcome {
+    var r = try zigprop.check(a, []const []const u32, anyNestedSlice, .{ .seed = 1, .max_cases = 12, .limits = .{ .max_len = 60, .max_total_elements = 1500 } });
+    defer r.deinit();
+    try expectDiscards(r);
+    return Outcome.of(r);
+}
+
+/// Discards after allocating in the case arena.
+fn shortBytes(ctx: *zigprop.GenContext) anyerror![]const u8 {
+    const out = try evenBytes(ctx);
+    return if (out.len > 8) error.InvalidGeneration else out;
+}
+
+fn runPassCustom(a: std.mem.Allocator) anyerror!Outcome {
+    var r = try zigprop.checkCustom(a, []const u8, shortBytes, anySlice, .{ .seed = 1, .max_cases = 12 });
+    defer r.deinit();
+    try expectDiscards(r);
+    return Outcome.of(r);
+}
+
+/// Draws an index below a length that is sometimes 0, which discards the
+/// attempt from inside the property.
+fn drawsFromSlice(_: *const Ctx, case: *zigprop.Case, _: void) anyerror!bool {
+    const xs = try case.generate([]const u8);
+    _ = try case.index(xs.len % 4);
+    return true;
+}
+
+fn runPassDraws(a: std.mem.Allocator) anyerror!Outcome {
+    var r = try zigprop.checkWith(a, void, *const Ctx, &ctx3, null, drawsFromSlice, .{ .seed = 1, .max_cases = 12 });
+    defer r.deinit();
+    try expectDiscards(r);
+    return Outcome.of(r);
+}
+
+fn runGaveUpDraws(a: std.mem.Allocator) anyerror!Outcome {
+    var r = try zigprop.checkWith(a, void, *const Ctx, &ctx3, null, drawsFromSlice, .{ .seed = 1, .max_cases = 100, .max_discards = 2 });
+    defer r.deinit();
+    try expectDiscards(r);
+    return Outcome.of(r);
+}
+
+/// One entry per way to end the regression phase without a failure: not
+/// replayed, discarded, passed with a rest, and passed (unverified).
+const quiet_entries = [_]zigprop.Regression{
+    .{ .id = "oom", .gen_version = zigprop.generator_version + 1, .choices = &.{} },
+    .{ .id = "oom", .gen_version = zigprop.generator_version, .choices = &.{2} },
+    .{ .id = "oom", .gen_version = zigprop.generator_version, .choices = &.{ 0, 7 } },
+    .{ .id = "oom", .gen_version = zigprop.generator_version, .choices = &.{ 1, 0, 9 } },
+};
+
+fn quietRegressions(a: std.mem.Allocator, max_cases: usize, max_discards: usize) anyerror!Outcome {
+    var r = try zigprop.check(a, []const u8, anySlice, .{ .seed = 1, .max_cases = max_cases, .max_discards = max_discards, .limits = tight_limits, .regressions = &quiet_entries, .regression_id = "oom" });
+    defer r.deinit();
+    const summary = switch (r) {
+        .passed => |p| p.regressions,
+        .gave_up => |g| g.regressions,
+        .failed => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(1, summary.passed);
+    try std.testing.expectEqual(1, summary.unverified);
+    try std.testing.expectEqual(3, summary.stale.len);
+    for (summary.stale, [_]zigprop.StaleReason{ .gen_version_mismatch, .discarded, .unconsumed_suffix }) |s, reason| {
+        try std.testing.expectEqual(reason, s.reason);
+    }
+    return Outcome.of(r);
+}
+
+fn runPassRegressions(a: std.mem.Allocator) anyerror!Outcome {
+    return quietRegressions(a, 5, 1000);
+}
+
+fn runGaveUpRegressions(a: std.mem.Allocator) anyerror!Outcome {
+    return quietRegressions(a, 100, 2);
+}
+
+/// Only the first stale entry of a run allocates the list, so each
+/// reason needs a run in which it comes first.
+fn runPassOneStale(comptime reason: zigprop.StaleReason) Run {
+    const entry: zigprop.Regression = .{
+        .id = "oom",
+        .gen_version = zigprop.generator_version + @intFromBool(reason == .gen_version_mismatch),
+        .fingerprint = if (reason == .fingerprint_mismatch) .{ .type_hash = 0, .max_len = 0, .max_depth = 0, .custom_generator = false } else null,
+        .choices = switch (reason) {
+            .gen_version_mismatch, .fingerprint_mismatch => &.{},
+            .discarded => &.{2},
+            .unconsumed_suffix => &.{ 0, 7 },
+        },
+    };
+    return struct {
+        fn run(a: std.mem.Allocator) anyerror!Outcome {
+            var r = try zigprop.check(a, []const u8, anySlice, .{ .seed = 1, .max_cases = 2, .limits = tight_limits, .regressions = &.{entry}, .regression_id = "oom" });
+            defer r.deinit();
+            try std.testing.expect(r == .passed);
+            try std.testing.expectEqual(1, r.passed.regressions.stale.len);
+            try std.testing.expectEqual(reason, r.passed.regressions.stale[0].reason);
+            return Outcome.of(r);
+        }
+    }.run;
+}
+
 /// The OrError wrappers: only the error is observable, so the outcome
 /// is the variant it maps to (`error.PropertyFailed` for a failure).
 /// Printing the report allocates too; a failure there shortens the text
@@ -534,6 +688,26 @@ test "oom: a property error survives every allocation failure with the same erro
 
 test "oom: a property that draws survives every allocation failure" {
     _ = try expectOomSafe("checkWith void drawing in the property", runCheckWithDraws);
+}
+
+test "oom: a run that passes survives every allocation failure" {
+    _ = try expectOomSafeAs(.passed, "check []const u8 passing", runPassSlice);
+    _ = try expectOomSafeAs(.passed, "check [][]u32 passing", runPassNestedSlice);
+    _ = try expectOomSafeAs(.passed, "checkCustom []const u8 passing", runPassCustom);
+    _ = try expectOomSafeAs(.passed, "checkWith void drawing and passing", runPassDraws);
+}
+
+test "oom: a run that gives up survives every allocation failure" {
+    _ = try expectOomSafeAs(.gave_up, "check []const u8 giving up", runGaveUpSlice);
+    _ = try expectOomSafeAs(.gave_up, "checkWith void drawing and giving up", runGaveUpDraws);
+}
+
+test "oom: a regression summary without a failure survives every allocation failure" {
+    _ = try expectOomSafeAs(.passed, "check []const u8 passing with stale entries", runPassRegressions);
+    _ = try expectOomSafeAs(.gave_up, "check []const u8 giving up with stale entries", runGaveUpRegressions);
+    inline for (comptime std.enums.values(zigprop.StaleReason)) |reason| {
+        _ = try expectOomSafeAs(.passed, "check []const u8 passing with one stale entry, " ++ @tagName(reason), runPassOneStale(reason));
+    }
 }
 
 test "oom: outcomes that differ only in the property's error are not equal" {
