@@ -304,12 +304,16 @@ All runs are local, on x86-64 Linux with Zig 0.17.1.
   on `[]const u8` and `[]const []const u32`, including reports larger
   than the staging buffer, `checkCustom`, `checkWith` on
   a recursive type, with a property that returns errors and with one
-  that draws, and a report with a stale entry; `zig build oom-full` adds
+  that draws, and a report with a stale entry. It also covers runs that
+  pass and runs that give up, comparing their case and discard counts
+  and regression summary: `check`, `checkCustom` (passing only) and
+  `checkWith` with a property that draws, each discarding some attempts,
+  and a passing run for each stale reason; `zig build oom-full` adds
   `check` on a recursive type, `u32` and a recursive union, `checkWith`
   on `[]const u8`, the three `OrError` wrappers, and the regression
-  replay path. Each case is one failing run with one seed, small limits
-  and a small budget, so other sizes and seeds, and runs that pass or
-  give up, are not covered. For the `OrError` wrappers only the returned
+  replay path. Each case is one run with one seed, small limits
+  and a small budget, so other sizes and seeds are not covered, nor are
+  the `OrError` wrappers on a run that passes or gives up. For the `OrError` wrappers only the returned
   error is compared, not the printed text. A swallowed failure that
   leaves the result unchanged is not detected.
 - The GitHub Actions workflows ran for the first time on
