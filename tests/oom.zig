@@ -19,6 +19,9 @@
 //! Any other result means a failure was swallowed and turned into a
 //! different outcome (a discard, `passed`, `gave_up`, a different
 //! counterexample, error or display).
+//! For OrError wrappers, compare the actual stderr text and returned error;
+//! only the two documented diagnostics for print-time OOM may replace
+//! their respective sections, and only when an allocation was refused.
 //!
 //! `zig build test` runs the smaller cases (`oom_options.full = false`);
 //! `zig build oom-full` runs every case below.
@@ -28,6 +31,7 @@ const zigprop = @import("zigprop");
 const options = @import("oom_options");
 
 const Tag = std.meta.Tag(zigprop.Report);
+const WrapperResult = enum { not_wrapper, success, property_failed, gave_up, stale_regression };
 
 /// What a run produced, copied out of the Report into `std.testing.allocator`.
 /// For a failure: where it came from (attempt or regression index), the
@@ -50,6 +54,7 @@ const Outcome = struct {
     evaluations: usize = 0,
     outcome: ?zigprop.ShrinkOutcome = null,
     details: []u8 = &.{},
+    wrapper_result: WrapperResult = .not_wrapper,
     /// How the report's payload was stored. Not part of `eql`: it depends
     /// on whether the allocator could grow the original choices.
     one_allocation: bool = false,
@@ -123,7 +128,7 @@ const Outcome = struct {
         return a.tag == b.tag and a.origin == b.origin and a.from_regression == b.from_regression and
             std.mem.eql(u64, a.original, b.original) and std.mem.eql(u64, a.shrunk, b.shrunk) and
             sameFailure(a.failure, b.failure) and a.evaluations == b.evaluations and a.outcome == b.outcome and
-            std.mem.eql(u8, a.details, b.details);
+            a.wrapper_result == b.wrapper_result and std.mem.eql(u8, a.details, b.details);
     }
 
     fn sameFailure(a: ?zigprop.Failure, b: ?zigprop.Failure) bool {
@@ -220,9 +225,12 @@ fn expectBaseline(name: []const u8, run: Run, baseline: Outcome, faults: *Faulty
     };
     defer got.deinit();
     if (got.eql(baseline)) return;
+    if (faults.failed_alloc and got.wrapper_result == .property_failed and
+        baseline.wrapper_result == .property_failed and
+        failureTextMatches(baseline.details, got.details)) return;
     std.debug.print("{s} (alloc {any}, resize {any}, move {}): the result changed\n", .{ name, faults.alloc, faults.resize, faults.move });
     for ([_]Outcome{ got, baseline }, [_][]const u8{ "got", "expected" }) |o, label| {
-        std.debug.print("{s} {s} origin {d} shrunk {any} evals {d}\n{s}", .{ label, @tagName(o.tag), o.origin, o.shrunk, o.evaluations, o.details });
+        std.debug.print("{s} {s} origin {d} shrunk {any} evals {d} wrapper result {s}\n{s}", .{ label, @tagName(o.tag), o.origin, o.shrunk, o.evaluations, @tagName(o.wrapper_result), o.details });
     }
     return error.TestUnexpectedResult;
 }
@@ -273,6 +281,10 @@ fn expectOomSafeAs(tag: Tag, name: []const u8, run: Run) !Points {
     defer baseline.deinit();
     try std.testing.expectEqual(tag, baseline.tag);
 
+    return sweep(name, run, baseline);
+}
+
+fn sweep(name: []const u8, run: Run, baseline: Outcome) !Points {
     const allocs = try sweepAllocs(name, run, baseline, .from, .never);
     _ = try sweepAllocs(name, run, baseline, .only, .never);
     _ = try sweepAllocs(name, run, baseline, .from, .{ .from = 0 });
@@ -605,28 +617,186 @@ fn runPassOneStale(comptime reason: zigprop.StaleReason) Run {
     }.run;
 }
 
-/// The OrError wrappers: only the error is observable, so the outcome
-/// is the variant it maps to (`error.PropertyFailed` for a failure).
-/// Printing the report allocates too; a failure there shortens the text
-/// and must not change the error.
-fn orErrorOutcome(result: anyerror!void) anyerror!Outcome {
-    result catch |err| {
-        if (err == error.PropertyFailed) return .{ .tag = .failed };
-        return err;
+/// The wrapper is the public entry point, not a second implementation of
+/// finish(). Capture std.debug.print using its recursive stderr lock and a
+/// temporary file. Redirect only the locked writer, not the process's fd;
+/// the test runner and diagnostics regain their original writer on return.
+/// Capture storage deliberately does not use the allocator being faulted.
+fn orErrorOutcome(comptime wrapper: anytype, args: anytype) anyerror!Outcome {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const file = try tmp.dir.createFile(io, "stderr", .{ .read = true });
+    defer file.close(io);
+
+    const result = blk: {
+        const locked = std.debug.lockStderr(&.{});
+        defer std.debug.unlockStderr();
+        const previous = locked.file_writer.*;
+        defer locked.file_writer.* = previous;
+        locked.file_writer.* = .init(file, io, &.{});
+        break :blk @call(.auto, wrapper, args);
     };
-    return .{ .tag = .passed };
+
+    const len = try file.length(io);
+    const output = try std.testing.allocator.alloc(u8, @intCast(len));
+    errdefer std.testing.allocator.free(output);
+    try std.testing.expectEqual(output.len, try file.readPositionalAll(io, output, 0));
+
+    const mapped: WrapperResult = if (result) |_| .success else |e| switch (e) {
+        error.PropertyFailed => .property_failed,
+        error.GaveUp => .gave_up,
+        error.StaleRegression => .stale_regression,
+        else => {
+            // A core error must happen before finish() prints anything.
+            try std.testing.expectEqualStrings("", output);
+            return e;
+        },
+    };
+    return .{
+        .tag = switch (mapped) {
+            .property_failed => .failed,
+            .gave_up => .gave_up,
+            .success, .stale_regression => .passed,
+            .not_wrapper => unreachable,
+        },
+        .wrapper_result = mapped,
+        .details = output,
+    };
 }
 
+const entry_header = "  regression entry (paste into regressions.zon .entries):\n";
+const drawn_oom = "  drawn: (unavailable: error.WriteFailed)\n";
+const entry_write_failed = "    (unavailable: error.WriteFailed)\n";
+const entry_oom = "    (unavailable: error.OutOfMemory)\n";
+
+/// A print-time OOM may replace exactly the drawn section (if present)
+/// and/or the entry line. Everything else, including the header and
+/// stale diagnostics, must still be byte-identical to the baseline.
+fn failureTextMatches(expected: []const u8, actual: []const u8) bool {
+    const en = std.mem.indexOf(u8, expected, entry_header) orelse return false;
+    const an = std.mem.indexOf(u8, actual, entry_header) orelse return false;
+    const expected_prefix = expected[0..en];
+    const actual_prefix = actual[0..an];
+    const expected_entry = expected[en + entry_header.len ..];
+    const actual_entry = actual[an + entry_header.len ..];
+    if (!std.mem.eql(u8, expected_entry, actual_entry) and !std.mem.eql(u8, actual_entry, entry_write_failed) and !std.mem.eql(u8, actual_entry, entry_oom)) return false;
+    if (std.mem.eql(u8, expected_prefix, actual_prefix)) return true;
+    const drawn = std.mem.indexOf(u8, expected_prefix, "  drawn:\n") orelse return false;
+    return std.mem.startsWith(u8, actual_prefix, expected_prefix[0..drawn]) and
+        std.mem.eql(u8, actual_prefix[drawn..], drawn_oom);
+}
+
+const Wrapper = enum { check, custom, with };
+const Stale = enum { none, strict, warn, fail };
+
+fn runQuietWrapper(comptime wrapper: Wrapper, comptime tag: Tag, comptime stale: Stale) Run {
+    const config: zigprop.Config = .{
+        .seed = 1,
+        .max_cases = if (tag == .passed) 12 else 100,
+        .max_discards = if (tag == .passed) 1000 else 2,
+        .limits = if (wrapper == .check) tight_limits else .{},
+        .regressions = if (stale == .none or stale == .strict) &.{} else quiet_entries[0..1],
+        .regression_id = "oom",
+        .fail_on_stale = stale == .fail or stale == .strict,
+    };
+    return struct {
+        fn run(a: std.mem.Allocator) anyerror!Outcome {
+            return switch (wrapper) {
+                .check => orErrorOutcome(zigprop.checkOrError, .{ a, []const u8, anySlice, config }),
+                .custom => orErrorOutcome(zigprop.checkCustomOrError, .{ a, []const u8, shortBytes, anySlice, config }),
+                .with => orErrorOutcome(zigprop.checkWithOrError, .{ a, void, *const Ctx, &ctx3, null, drawsFromSlice, config }),
+            };
+        }
+    }.run;
+}
+
+const stale_config: zigprop.Config = .{
+    .seed = 1,
+    .max_cases = 20,
+    .shrink_budget = budget,
+    .regressions = quiet_entries[0..1],
+    .regression_id = "oom",
+    .fail_on_stale = true,
+};
+
 fn runCheckOrError(a: std.mem.Allocator) anyerror!Outcome {
-    return orErrorOutcome(zigprop.checkOrError(a, []const u8, shortSlice, .{ .seed = 1, .max_cases = 20, .shrink_budget = budget }));
+    return orErrorOutcome(zigprop.checkOrError, .{ a, []const u8, shortSlice, stale_config });
 }
 
 fn runCheckCustomOrError(a: std.mem.Allocator) anyerror!Outcome {
-    return orErrorOutcome(zigprop.checkCustomOrError(a, []const u8, evenBytes, shortSlice, .{ .seed = 1, .max_cases = 20, .shrink_budget = budget }));
+    return orErrorOutcome(zigprop.checkCustomOrError, .{ a, []const u8, evenBytes, shortSlice, stale_config });
 }
 
 fn runCheckWithOrErrorTree(a: std.mem.Allocator) anyerror!Outcome {
-    return orErrorOutcome(zigprop.checkWithOrError(a, Tree, *const Ctx, &ctx3, null, leafOnlyWith, .{ .seed = 1, .max_cases = 20, .shrink_budget = budget, .limits = tree_limits }));
+    var config = stale_config;
+    config.limits = tree_limits;
+    return orErrorOutcome(zigprop.checkWithOrError, .{ a, Tree, *const Ctx, &ctx3, null, leafOnlyWith, config });
+}
+
+fn runCheckWithOrErrorDraws(a: std.mem.Allocator) anyerror!Outcome {
+    var config = stale_config;
+    config.seed = 3;
+    return orErrorOutcome(zigprop.checkWithOrError, .{ a, void, *const Ctx, &ctx3, null, drawsInProperty, config });
+}
+
+fn expectedStaleNotice() ![]u8 {
+    return std.fmt.allocPrint(std.testing.allocator, "zigprop: stale regression #0 \"oom\": gen_version_mismatch (entry {d}, current {d}); not replayed. Re-run and paste the newly printed entry.\n", .{ zigprop.generator_version + 1, zigprop.generator_version });
+}
+
+fn expectQuietWrapper(comptime wrapper: Wrapper, comptime tag: Tag, comptime stale: Stale) !void {
+    const run = runQuietWrapper(wrapper, tag, stale);
+    const baseline = try run(std.testing.allocator);
+    defer baseline.deinit();
+    try std.testing.expectEqual(tag, baseline.tag);
+    const expected: WrapperResult = if (tag == .gave_up) .gave_up else if (stale == .fail) .stale_regression else .success;
+    try std.testing.expectEqual(expected, baseline.wrapper_result);
+    const notice = try expectedStaleNotice();
+    defer std.testing.allocator.free(notice);
+    try std.testing.expectEqualStrings(if (stale == .none or stale == .strict) "" else notice, baseline.details);
+    _ = try sweep(@tagName(wrapper) ++ "OrError " ++ @tagName(tag) ++ " " ++ @tagName(stale), run, baseline);
+}
+
+fn runMixedStaleWrapper(comptime tag: Tag) Run {
+    const entries = quiet_entries ++ [_]zigprop.Regression{.{
+        .id = "oom",
+        .gen_version = zigprop.generator_version,
+        .fingerprint = .{ .type_hash = 0, .max_len = 0, .max_depth = 0, .custom_generator = false },
+        .choices = &.{},
+    }};
+    const config: zigprop.Config = .{
+        .seed = 1,
+        .max_cases = if (tag == .passed) 5 else 100,
+        .max_discards = if (tag == .passed) 1000 else 2,
+        .limits = tight_limits,
+        .regressions = &entries,
+        .regression_id = "oom",
+        .fail_on_stale = true,
+    };
+    return struct {
+        fn run(a: std.mem.Allocator) anyerror!Outcome {
+            return orErrorOutcome(zigprop.checkOrError, .{ a, []const u8, anySlice, config });
+        }
+    }.run;
+}
+
+fn expectFailedWrapper(name: []const u8, run: Run, draws: bool) !void {
+    const baseline = try run(std.testing.allocator);
+    defer baseline.deinit();
+    try std.testing.expectEqual(Tag.failed, baseline.tag);
+    try std.testing.expectEqual(WrapperResult.property_failed, baseline.wrapper_result);
+    const notice = try expectedStaleNotice();
+    defer std.testing.allocator.free(notice);
+    try std.testing.expect(std.mem.startsWith(u8, baseline.details, notice));
+    try std.testing.expect(std.mem.indexOf(u8, baseline.details, "zigprop: property failed (seed ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, baseline.details, "  failure: returned false\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, baseline.details, "  original: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, baseline.details, "  shrunk:   ") != null);
+    try std.testing.expectEqual(draws, std.mem.indexOf(u8, baseline.details, "  drawn:\n") != null);
+    const entry = std.mem.indexOf(u8, baseline.details, entry_header) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.startsWith(u8, baseline.details[entry + entry_header.len ..], "    .{"));
+    try std.testing.expect(std.mem.indexOf(u8, baseline.details, "unavailable:") == null);
+    _ = try sweep(name, run, baseline);
 }
 
 /// The regression replay path: the entry fails, so shrinking starts
@@ -726,8 +896,58 @@ test "oom (full): every entry point, the regression path and small max_depth rec
     _ = try expectOomSafe("check u32", runCheckU32);
     _ = try expectOomSafe("check Json", runCheckJson);
     _ = try expectOomSafe("checkWith []const u8", runCheckWithSlice);
-    _ = try expectOomSafe("checkOrError []const u8", runCheckOrError);
-    _ = try expectOomSafe("checkCustomOrError []const u8", runCheckCustomOrError);
-    _ = try expectOomSafe("checkWithOrError Tree", runCheckWithOrErrorTree);
     _ = try expectOomSafe("check []const u8 regression replay", runRegressionSlice);
+}
+
+test "oom: OrError passing and giving up preserve stderr and error precedence" {
+    inline for (comptime std.enums.values(Wrapper)) |wrapper| {
+        inline for (.{ Tag.passed, Tag.gave_up }) |tag| {
+            inline for (comptime std.enums.values(Stale)) |stale| {
+                try expectQuietWrapper(wrapper, tag, stale);
+            }
+        }
+    }
+}
+
+test "oom: OrError prints all stale reasons in order" {
+    const notice = try expectedStaleNotice();
+    defer std.testing.allocator.free(notice);
+    const expected = try std.mem.concat(std.testing.allocator, u8, &.{
+        notice,
+        "zigprop: stale regression #1 \"oom\": discarded; the replay was discarded. Re-run and paste the newly printed entry.\n",
+        "zigprop: stale regression #2 \"oom\": unconsumed_suffix; the replay passed without consuming the whole entry. Re-run and paste the newly printed entry.\n",
+        "zigprop: stale regression #4 \"oom\": fingerprint_mismatch (differs: type_hash max_len); not replayed. Re-run and paste the newly printed entry.\n",
+    });
+    defer std.testing.allocator.free(expected);
+    inline for (.{ Tag.passed, Tag.gave_up }) |tag| {
+        const run = runMixedStaleWrapper(tag);
+        const baseline = try run(std.testing.allocator);
+        defer baseline.deinit();
+        try std.testing.expectEqual(tag, baseline.tag);
+        try std.testing.expectEqual(if (tag == .passed) WrapperResult.stale_regression else .gave_up, baseline.wrapper_result);
+        try std.testing.expectEqualStrings(expected, baseline.details);
+        _ = try sweep("checkOrError mixed stale " ++ @tagName(tag), run, baseline);
+    }
+}
+
+test "oom: OrError fallback comparison preserves the rest of stderr" {
+    const prefix = "stale notice\n  original: x\n  shrunk: y\n";
+    const drawn = "  drawn:\n    step 0: y\n";
+    const entry = "    .{ .id = \"oom\" },\n";
+    const expected = prefix ++ drawn ++ entry_header ++ entry;
+    try std.testing.expect(failureTextMatches(expected, prefix ++ drawn_oom ++ entry_header ++ entry));
+    try std.testing.expect(failureTextMatches(expected, prefix ++ drawn ++ entry_header ++ entry_write_failed));
+    try std.testing.expect(failureTextMatches(expected, prefix ++ drawn_oom ++ entry_header ++ entry_oom));
+    try std.testing.expect(!failureTextMatches(expected, prefix ++ entry_header ++ entry));
+    try std.testing.expect(!failureTextMatches(expected, prefix ++ drawn_oom ++ entry_header ++ "garbage\n"));
+    try std.testing.expect(!failureTextMatches(expected, "corrupt\n" ++ drawn_oom ++ entry_header ++ entry_oom));
+    try std.testing.expect(!failureTextMatches(prefix ++ entry_header ++ entry, prefix ++ drawn_oom ++ entry_header ++ entry));
+}
+
+test "oom (full): OrError failures preserve stderr and permit only print-time OOM fallbacks" {
+    if (!options.full) return error.SkipZigTest;
+    try expectFailedWrapper("checkOrError []const u8", runCheckOrError, false);
+    try expectFailedWrapper("checkCustomOrError []const u8", runCheckCustomOrError, false);
+    try expectFailedWrapper("checkWithOrError Tree", runCheckWithOrErrorTree, false);
+    try expectFailedWrapper("checkWithOrError draws", runCheckWithOrErrorDraws, true);
 }
