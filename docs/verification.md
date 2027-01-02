@@ -308,14 +308,48 @@ All runs are local, on x86-64 Linux with Zig 0.17.1.
   pass and runs that give up, comparing their case and discard counts
   and regression summary: `check`, `checkCustom` (passing only) and
   `checkWith` with a property that draws, each discarding some attempts,
-  and a passing run for each stale reason; `zig build oom-full` adds
-  `check` on a recursive type, `u32` and a recursive union, `checkWith`
-  on `[]const u8`, the three `OrError` wrappers, and the regression
-  replay path. Each case is one run with one seed, small limits
-  and a small budget, so other sizes and seeds are not covered, nor are
-  the `OrError` wrappers on a run that passes or gives up. For the `OrError` wrappers only the returned
-  error is compared, not the printed text. A swallowed failure that
-  leaves the result unchanged is not detected.
+  and a passing run for each stale reason. The three `OrError` wrappers
+  are also swept on passing and giving-up runs in `zig build test`:
+  no stale entry (with either value of `fail_on_stale`), a stale
+  warning, and a stale entry that is an error (`GaveUp` takes
+  precedence). A mixed-regression case through `checkOrError` pins
+  all four stale notices, their order, fingerprint details and indices.
+  `zig build oom-full` adds `check` on a recursive type, `u32` and a
+  recursive union, `checkWith` on `[]const u8`, the regression replay
+  path, and failures through all three wrappers, including a drawing
+  property and stale entries with `fail_on_stale = true` (property
+  failure takes precedence).
+  The wrapper sweep calls the actual public API, comparing the exact
+  returned result (success, `PropertyFailed`, `GaveUp` or
+  `StaleRegression`) and captured stderr bytes against the fault-free
+  baseline. A propagated core OOM must print nothing. Only after an
+  injected alloc failure may a failure's drawn section be replaced by
+  the exact `error.WriteFailed` diagnostic, or the regression entry by
+  the exact `error.WriteFailed` or `error.OutOfMemory` diagnostic:
+  Zig's allocating writer surfaces OOM as `WriteFailed` during writes
+  and as `OutOfMemory` when taking ownership. All other bytes must match.
+  Capturing the locked debug writer in a temporary file uses the test
+  I/O and allocator, not the allocator under test; production code and
+  public API are unchanged.
+  Each case is one run with one seed, small limits and a small budget,
+  so other sizes and seeds are not covered. The wrappers do not expose
+  case/discard counts; the core Report sweep checks those. Differential
+  comparison cannot detect a fault that leaves the return value and
+  visible output unchanged, or a consistent change in unpinned output.
+  The fallback check observes an injected allocation failure, not the
+  exact print-time allocation that caused it.
+  To check detection, run `python3 scripts/mutate-orerror.py`
+  with Zig 0.17.1 on PATH (or pass `--zig /path/to/zig`). It first runs
+  the clean wrapper tests, then compiles each independent mutant in a
+  temporary checkout copy and requires a test failure, not just a
+  compile failure. Mutants cover swallowing a stale-list OOM, wrong
+  error precedence, missing or incorrect stale diagnostics, malformed
+  print-time fallback diagnostics, and output on a propagated core OOM.
+  On x86-64 Linux with Zig 0.17.1, the clean wrapper suite passed and
+  all ten independent mutants compiled and were killed by assertions
+  (2027-01-02). Use `--logs <directory>` to retain compiler and test
+  output per mutant. The script is a developer verification command,
+  not a CI gate.
 - The GitHub Actions workflows ran for the first time on
   2026-11-19, after the repository went public: CI and Formal
   verification both passed. The Benchmarks workflow runs on demand and
